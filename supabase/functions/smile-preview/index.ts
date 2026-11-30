@@ -82,12 +82,10 @@ async function recover(paths: Paths, manifest: SmileManifest): Promise<SmileMani
       markerStartedAt = value.startedAt;
     } catch (error) { if (error instanceof SmileError) throw error; throw new SmileError('storage_error', 503); }
   }
-  const recovered = recoverSmileManifest(manifest, markerStartedAt, resultExists);
-  if (recovered.status !== manifest.status) {
-    // Результат и marker — источник восстановления, даже если запись manifest не доехала.
-    await saveManifest(paths, recovered).catch(() => {});
-  }
-  return recovered;
+  // Recovery is a read-only projection: marker/result are already durable. A
+  // Storage upsert has no compare-and-swap; persisting this potentially stale
+  // snapshot could erase a newer provider acknowledgement or terminal status.
+  return recoverSmileManifest(manifest, markerStartedAt, resultExists);
 }
 
 async function statusResponse(paths: Paths, manifest: SmileManifest): Promise<Response> {
@@ -280,7 +278,7 @@ Deno.serve(async (req) => {
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.mask, { upsert: false })),
       ]);
       if (photo.error || mask.error || !photo.data || !mask.data) throw new SmileError('storage_error', 503);
-      return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
+      return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'], photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
     }
 
     const paths = smilePaths(userId, body.jobId);

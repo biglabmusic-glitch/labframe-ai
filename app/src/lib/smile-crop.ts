@@ -2,6 +2,7 @@ import {
   compositeSmileCropPixels, locateManualSmileCrop, locateSmileCrop, smileCropMask, SmileCropError,
   type SmileCropGeometry, type SmileCropPoint,
 } from './smile-crop-geometry';
+import { smileCropQualityHints } from './smile-crop-quality';
 export { SmileCropError } from './smile-crop-geometry';
 export type { SmileCropGeometry } from './smile-crop-geometry';
 
@@ -10,6 +11,8 @@ export interface PreparedSmileCrop extends SmileCropGeometry {
   /** Only this mouth-only PNG and its mask are sent to the encrypted API. */
   photo: Blob;
   mask: Blob;
+  /** Nonblocking local hints, never an assessment of dental or AI quality. */
+  qualityHints?: string[];
 }
 
 const ASSETS = '/models/face-landmarker';
@@ -51,7 +54,8 @@ async function rasterizeCrop(bitmap: ImageBitmap, geometry: SmileCropGeometry, s
   mask.context.putImageData(new ImageData(rgba, width, height), 0, 0);
   const [photoBlob, maskBlob] = await Promise.all([png(crop.image, signal), png(mask.image, signal)]);
   signal?.throwIfAborted();
-  return { ...geometry, photo: photoBlob, mask: maskBlob };
+  const qualityHints = smileCropQualityHints(crop.context.getImageData(0, 0, width, height).data, width, height, binary);
+  return { ...geometry, photo: photoBlob, mask: maskBlob, qualityHints };
 }
 
 /** The cropped-smile path never loads MediaPipe and never requires eyes/nose. */

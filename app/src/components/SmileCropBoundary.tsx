@@ -3,13 +3,16 @@ import { locateManualSmileCrop, type SmileCropPoint } from '../lib/smile-crop-ge
 
 interface Props {
   url: string; width: number; height: number; preparing: boolean;
+  viewRegion?: { x: number; y: number; width: number; height: number } | null;
   initialBoundary?: readonly SmileCropPoint[] | null;
   onChange: () => void; onConfirm: (points: SmileCropPoint[]) => void;
 }
 const LABELS = ['Левый край', 'Верхний левый край', 'Верхний центр', 'Верхний правый край',
   'Правый край', 'Нижний правый край', 'Нижний центр', 'Нижний левый край'];
 
-export function SmileCropBoundary({ url, width, height, preparing, initialBoundary, onChange, onConfirm }: Props) {
+export function SmileCropBoundary({ url, width, height, preparing, initialBoundary, viewRegion, onChange, onConfirm }: Props) {
+  // Zoom changes only the local viewport; all handles remain in source pixels.
+  const view = viewRegion ?? { x: 0, y: 0, width, height };
   const [points, setPoints] = useState<SmileCropPoint[]>(() => initialBoundary?.map((p) => ({ ...p })) ?? Array.from({ length: 8 }, (_, i) => {
     const angle = Math.PI + i * Math.PI / 4;
     return { x: width * (0.5 + 0.32 * Math.cos(angle)), y: height * (0.52 + 0.18 * Math.sin(angle)) };
@@ -17,14 +20,17 @@ export function SmileCropBoundary({ url, width, height, preparing, initialBounda
   const drag = useRef<{ id: number; index: number; x: number; y: number; points: SmileCropPoint[] } | null>(null);
   let valid = true;
   try { locateManualSmileCrop(width, height, points); } catch { valid = false; }
-  const radius = Math.max(width / 40, 6);
+  const radius = Math.max(view.width / 40, 6);
   const move = (index: number, x: number, y: number) => {
     onChange();
-    setPoints((old) => old.map((p, i) => i === index ? { x: Math.max(0, Math.min(width, x)), y: Math.max(0, Math.min(height, y)) } : p));
+    setPoints((old) => old.map((p, i) => i === index ? {
+      x: Math.max(view.x, Math.min(view.x + view.width, x)), y: Math.max(view.y, Math.min(view.y + view.height, y)),
+    } : p));
   };
   function position(event: PointerEvent<SVGSVGElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
-    return { x: (event.clientX - rect.left) / rect.width * width, y: (event.clientY - rect.top) / rect.height * height };
+    return { x: view.x + (event.clientX - rect.left) / rect.width * view.width,
+      y: view.y + (event.clientY - rect.top) / rect.height * view.height };
   }
   function start(event: PointerEvent<SVGSVGElement>) {
     const index = Number((event.target as Element).getAttribute('data-point'));
@@ -39,22 +45,22 @@ export function SmileCropBoundary({ url, width, height, preparing, initialBounda
     const p = position(event);
     if (active.index >= 0) move(active.index, p.x, p.y);
     else {
-      const dx = Math.max(-Math.min(...active.points.map((v) => v.x)), Math.min(width - Math.max(...active.points.map((v) => v.x)), p.x - active.x));
-      const dy = Math.max(-Math.min(...active.points.map((v) => v.y)), Math.min(height - Math.max(...active.points.map((v) => v.y)), p.y - active.y));
+      const dx = Math.max(view.x - Math.min(...active.points.map((v) => v.x)), Math.min(view.x + view.width - Math.max(...active.points.map((v) => v.x)), p.x - active.x));
+      const dy = Math.max(view.y - Math.min(...active.points.map((v) => v.y)), Math.min(view.y + view.height - Math.max(...active.points.map((v) => v.y)), p.y - active.y));
       onChange(); setPoints(active.points.map((v) => ({ x: v.x + dx, y: v.y + dy })));
     }
   }
   return <div className="smile-boundary-editor">
     <p className="smile-hint">Переместите точки по внутреннему краю губ: внутри контура должны быть видимые зубы. За середину можно сдвинуть всю область.</p>
-    <svg viewBox={`0 0 ${width} ${height}`} style={{ aspectRatio: `${width} / ${height}` }}
+    <svg viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`} style={{ aspectRatio: `${view.width} / ${view.height}` }}
       onPointerDown={start} onPointerMove={update} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
       aria-label="Область изменения на обрезанной улыбке">
       <image href={url} width={width} height={height} />
-      <polygon points={points.map((p) => `${p.x},${p.y}`).join(' ')} fill="rgba(147,213,225,.22)" stroke={valid ? '#93d5e1' : '#f2b29b'} strokeWidth={width / 200} data-point="-1" />
+      <polygon points={points.map((p) => `${p.x},${p.y}`).join(' ')} fill="rgba(147,213,225,.22)" stroke={valid ? '#93d5e1' : '#f2b29b'} strokeWidth={view.width / 200} data-point="-1" />
       {points.map((p, index) => <g key={index} role="slider" tabIndex={0} aria-label={LABELS[index]} aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={Math.round(p.x / width * 100)} aria-valuetext={`${Math.round(p.x / width * 100)}% по горизонтали, ${Math.round(p.y / height * 100)}% по вертикали`}
         onKeyDown={(event) => {
-          const step = Math.max(1, Math.round(width / (event.shiftKey ? 50 : 250)));
+          const step = Math.max(1, Math.round(view.width / (event.shiftKey ? 50 : 250)));
           if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
             event.preventDefault(); move(index, p.x + (event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0),
               p.y + (event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0));

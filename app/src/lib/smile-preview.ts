@@ -8,7 +8,7 @@ export const SMILE_SHADES = [
 ] as const;
 
 export type SmileShade = typeof SMILE_SHADES[number];
-export type SmileShape = 'original' | 'square' | 'triangular' | 'rounded';
+export type SmileShape = 'natural' | 'original' | 'square' | 'triangular' | 'rounded';
 export type SmileRehabilitationMode = 'total' | 'front';
 export interface SmileSettings {
   rehabilitationMode?: SmileRehabilitationMode;
@@ -32,6 +32,7 @@ export interface SmilePreparedJob {
   mask: { uploadUrl: string; path: string };
   encryption: SmileEncryption;
   rehabilitationModes?: SmileRehabilitationMode[];
+  shapes?: SmileShape[];
 }
 export interface SmileJobStatus {
   jobId: string;

@@ -28,7 +28,7 @@ export interface SmileSettings {
   shade?: typeof SMILE_SHADES[number];
   teeth: number[];
   shades: Record<string, string>;
-  shape: 'original' | 'square' | 'triangular' | 'rounded';
+  shape: 'natural' | 'original' | 'square' | 'triangular' | 'rounded';
   zenithMode: 'preserve' | 'allow';
   zenithInstruction?: string;
   translucency: 'none' | 'natural';
@@ -144,7 +144,8 @@ export function validateSmileSettings(value: unknown): SmileSettings {
     }
   }
   if (teeth.some((n) => !Object.hasOwn(shades, String(n)))) throw new SmileError('bad_settings');
-  if (!['original', 'square', 'triangular', 'rounded'].includes(String(value.shape)) ||
+  if (!['natural', 'original', 'square', 'triangular', 'rounded'].includes(String(value.shape)) ||
+    (value.shape === 'natural' && rehabilitationMode === undefined) ||
     !['preserve', 'allow'].includes(String(value.zenithMode)) ||
     !['none', 'natural'].includes(String(value.translucency))) throw new SmileError('bad_settings');
   let zenithInstruction: string | undefined;
@@ -187,6 +188,7 @@ export function smilePaths(userId: number, jobId: unknown) {
 
 export function buildSmilePrompt(settings: SmileSettings, maskMode: 'reference' | 'native' = 'reference'): string {
   const shape = {
+    natural: 'AESTHETIC REDESIGN: create a visibly improved, harmonious natural smile, rather than simply whitening the existing irregular crowns. Harmonize visible crown widths, lengths, contours and apparent alignment; improve small visible gaps, uneven incisal edges and mild crowding within the existing mouth opening. Keep individually separated crowns, slightly dominant central incisors, narrower lateral incisors and believable canines. Preserve the dental midline, arch perspective and jaw relationship. Do not impose perfectly identical or oversized crowns. Do not claim to simulate orthodontics, treatment or hidden anatomy.',
     original: 'Retain the original individual crown shapes; improve only the requested shade and natural surface.',
     square: 'Use a natural square morphology: straighter lateral contours, more horizontal incisal edges, softly rounded corners. Central incisors slightly wider than lateral incisors, distinct but natural canines; lateral teeth follow the existing perspective.',
     triangular: 'Use a restrained natural triangular crown morphology, gently converging towards the cervical area, without changing tooth positions or the dental midline.',
@@ -202,8 +204,11 @@ export function buildSmilePrompt(settings: SmileSettings, maskMode: 'reference' 
       settings.rehabilitationMode === 'total'
         ? 'TOTAL REHABILITATION, BOTH ARCHES: change ALL already visible teeth in BOTH the UPPER and LOWER jaws, including visible posterior premolars and molars. Apply the requested shade and crown morphology to every visible tooth.'
         : 'FRONTAL REHABILITATION, BOTH ARCHES: change ONLY the visible incisors and canines in BOTH the UPPER and LOWER jaws, from canine to canine inclusive. ALL premolars and molars on BOTH sides of BOTH jaws must keep their original shade, shape, texture and positions. Identify the canine-to-premolar boundary from the anatomy; posterior teeth are protected.',
-      'Do not force a fixed number of teeth to be visible. Never reveal teeth covered by a lip or cheek, widen the mouth, lift a lip or fabricate a wider smile. Preserve jaw position, bite, dental midline, tooth positions, occlusion, depth and perspective.',
-      `COMMON SHADE: ${settings.shade}. Apply this shade only to the teeth permitted by the rehabilitation mode. Keep realistic enamel detail, shadows, individual crown boundaries and interproximal separations. No fused crowns, duplicated teeth, doubled incisal edges, extra cusps, repeated textures or halo outlines.`,
+      'Do not force a fixed number of teeth to be visible. Never reveal teeth covered by a lip or cheek, widen the mouth, lift a lip or fabricate a wider smile. Preserve jaw position, bite, dental midline, depth and perspective.',
+      settings.shape === 'natural'
+        ? 'The permitted change is a cosmetic redesign of the already visible crowns. Apparent crown alignment and small tooth-to-tooth gaps may improve; jaw position, gingival attachment points and the existing mouth opening are fixed. Do not replace gum tissue with teeth or move a tooth through a lip.'
+        : 'Preserve the existing tooth positions and occlusion; change only the requested crown morphology and shade.',
+      `COMMON SHADE: ${settings.shade}. Use this as a visual shade reference under the ORIGINAL lighting, not as a flat RGB colour or exposure adjustment. Apply it only to the teeth permitted by the rehabilitation mode. Preserve a gentle warmer cervical-to-incisal gradient, enamel detail, shadows, individual crown boundaries and interproximal separations. No fused crowns, duplicated teeth, doubled incisal edges, extra cusps, repeated textures or halo outlines.`,
       shape,
       settings.zenithMode === 'preserve'
         ? 'GINGIVA LOCKED: preserve the gingival zeniths, gumline, gingival edge, papillae and near-gum gaps exactly. Do not lift, lower, reshape or fill gingival tissue or cervical gaps. Only permitted crowns and their shade may change.'
@@ -482,10 +487,49 @@ export function smileMediaLocation(value: unknown): string | null {
 
 export interface SmileProviderOptions {
   apiKey: string; baseUrl?: string; signal: AbortSignal; fetcher?: typeof fetch;
+  /** Injectable transport for deterministic CDN recovery tests. */
+  downloadClient?: () => Deno.HttpClient;
   /** Persist acknowledgement before attempting to fetch a potentially slow result. */
   onAccepted?: (id: string) => Promise<void>;
 }
 export type SmileProviderTask = { status: 'processing'; id: string } | { status: 'done'; image: Uint8Array; id?: string };
+
+/** The same Polza file CDN needs HTTP/1 in the studio and smile workflows.
+ * Retry only this GET, never the paid submission. Each client is closed after
+ * its body is consumed/cancelled, and the caller's deadline always wins. */
+async function downloadSmileImage(url: URL, options: SmileProviderOptions): Promise<Uint8Array> {
+  const cdn = url.hostname === 's3.polza.ai';
+  for (let attempt = 0; ; attempt++) {
+    const signal = cdn ? AbortSignal.any([options.signal, AbortSignal.timeout(8_000)]) : options.signal;
+    let client: Deno.HttpClient | undefined;
+    let response: Response | undefined;
+    try {
+      if (cdn) client = options.downloadClient?.() ?? Deno.createHttpClient({ http1: true, http2: false });
+      response = await (options.fetcher ?? fetch)(url.href, { signal, redirect: 'error', ...(client ? { client } : {}) });
+      if (!response.ok) {
+        if (cdn && attempt === 0 && (response.status === 429 || response.status >= 500)) {
+          await response.body?.cancel().catch(() => {});
+          continue;
+        }
+        throw new SmileError('provider_unavailable', 503);
+      }
+      try { return await readSmileBytes(response, SMILE_MAX_BYTES, signal); }
+      catch (error) {
+        if (error instanceof SmileError && error.code === 'image_too_large') throw error;
+        // Interrupted/slow bodies may be fetched again from the same paid result.
+        if (cdn && attempt === 0 && !options.signal.aborted) continue;
+        throw new SmileError(options.signal.aborted ? 'timeout' : 'provider_unavailable', 503);
+      }
+    } catch (error) {
+      if (!(error instanceof SmileError) && cdn && attempt === 0 && !options.signal.aborted) continue;
+      if (error instanceof SmileError) throw error;
+      throw new SmileError(options.signal.aborted ? 'timeout' : 'provider_unavailable', 503);
+    } finally {
+      await response?.body?.cancel().catch(() => {});
+      client?.close();
+    }
+  }
+}
 
 async function smileProviderRequest(options: SmileProviderOptions, mediaId?: string, input?: Record<string, unknown>): Promise<SmileProviderTask> {
   const fetcher = options.fetcher ?? fetch;
@@ -511,7 +555,7 @@ async function smileProviderRequest(options: SmileProviderOptions, mediaId?: str
   const data = await request(new URL(mediaId ? `media/${mediaId}` : 'media', base).href,
     input ? { method: 'POST', body: JSON.stringify(input) } : undefined);
     options.signal.throwIfAborted();
-    if (data.error || data.status === 'failed') throw new SmileError('provider_failed', 502);
+    if (data.error || ['failed', 'cancelled', 'canceled'].includes(String(data.status))) throw new SmileError('provider_failed', 502);
     const location = smileMediaLocation(data);
     const taskId=typeof data.id==='string' && /^[a-zA-Z0-9_-]{1,128}$/.test(data.id) ? {id:data.id}:{};
     if (taskId.id) await options.onAccepted?.(taskId.id);
@@ -528,12 +572,8 @@ async function smileProviderRequest(options: SmileProviderOptions, mediaId?: str
       let url: URL;
       try { url = new URL(location); } catch { throw new SmileError('provider_response', 502); }
       if (url.protocol !== 'https:' || !(url.hostname === 'polza.ai' || url.hostname.endsWith('.polza.ai')) ||
-        url.username || url.password) throw new SmileError('provider_response', 502);
-      let image: Response;
-      try { image = await fetcher(url.href, { signal: options.signal, redirect: 'error' }); }
-      catch { throw new SmileError(options.signal.aborted ? 'timeout' : 'provider_unavailable', 503); }
-      if (!image.ok) throw new SmileError('provider_unavailable', 503);
-      return { status: 'done', image: await readSmileBytes(image, SMILE_MAX_BYTES, options.signal),...taskId };
+        url.username || url.password || url.port) throw new SmileError('provider_response', 502);
+      return { status: 'done', image: await downloadSmileImage(url, options), ...taskId };
     }
     if (!['pending', 'processing'].includes(String(data.status)) || typeof data.id !== 'string' ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(data.id)) throw new SmileError('provider_response', 502);
@@ -555,7 +595,12 @@ export async function createSmileTask(options: SmileProviderOptions & {
         { type: 'base64', data: options.photoData },
         ...(!options.settings.rehabilitationMode ? [{ type: 'base64', data: options.maskData }] : []),
       ],
-      aspect_ratio: '16:9', image_resolution: options.settings.imageResolution ?? '1K', output_format: 'png', max_images: 1,
+      aspect_ratio: '16:9', image_resolution: options.settings.imageResolution ?? '1K',
+      // Polza validates the selected provider's parameter catalog. The native
+      // Google route has no output_format; GPT Image 2 has neither this field
+      // nor max_images (its image count defaults to one).
+      ...(!['google/gemini-3.1-flash-image', 'openai/gpt-5.4-image-2'].includes(options.model) ? { output_format: 'png' } : {}),
+      ...(options.model !== 'openai/gpt-5.4-image-2' ? { max_images: 1 } : {}),
     },
   });
 }

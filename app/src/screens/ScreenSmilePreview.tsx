@@ -28,9 +28,7 @@ const POLL_LIMIT_MS = 12 * 60_000;
 const PROGRESS_STAGES = ['Подготовка и загрузка', 'Обработка улыбки', 'Сохранение результата'];
 const FORM_STEPS = [
   { title: 'Фото улыбки', hint: 'Загрузите портрет или обрезанную улыбку. Подготовим область рта сразу на устройстве.' },
-  { title: 'Вариант реабилитации', hint: 'Режим уже выбран. Можно продолжить или изменить его.' },
-  { title: 'Цвет зубов', hint: 'Один оттенок для всех изменяемых зубов обеих челюстей.' },
-  { title: 'Форма зубов', hint: 'Выберите форму и прозрачность режущего края.' },
+  { title: 'Настройки улыбки', hint: 'Начните с естественной улыбки в оттенке A1 или настройте свой вариант.' },
   { title: 'Проверка и запуск', hint: 'Проверьте настройки и фрагмент улыбки, затем создайте примерку.' },
 ];
 const MODES: Array<{ id: SmileRehabilitationMode; label: string; description: string }> = [
@@ -38,6 +36,7 @@ const MODES: Array<{ id: SmileRehabilitationMode; label: string; description: st
   { id: 'front', label: 'Фронтальная реабилитация', description: 'От клыка до клыка на обеих челюстях' },
 ];
 const SHAPES: Array<{ id: SmileShape; label: string }> = [
+  { id: 'natural', label: 'Естественная улыбка' },
   { id: 'original', label: 'Исходная' }, { id: 'square', label: 'Квадратная' },
   { id: 'triangular', label: 'Треугольная' }, { id: 'rounded', label: 'Округлая' },
 ];
@@ -56,12 +55,30 @@ function FormSection({ step, title, hint, children }: { step: string; title: str
 
 function ShapeGlyph({ shape }: { shape: SmileShape }) {
   const paths: Record<SmileShape, string> = {
+    natural: 'M13 8Q23 4 32 8L34 31Q34 38 28 39L16 38Q10 37 10 30Z',
     original: 'M13 8Q23 4 32 8L34 33Q32 39 24 38L14 39Q9 37 10 30Z',
     square: 'M12 8Q22 4 33 8L34 35Q34 39 29 39H14Q10 39 10 35Z',
     triangular: 'M17 7Q23 4 29 7L36 35Q36 39 31 39H13Q8 39 9 35Z',
     rounded: 'M13 9Q23 3 32 9Q38 22 33 34Q23 44 12 34Q7 22 13 9Z',
   };
   return <svg viewBox="0 0 46 46" width="44" height="44" aria-hidden="true"><path d={paths[shape]} fill="currentColor" /><path d="M16 14Q20 10 26 11" fill="none" stroke="var(--c-bg)" strokeOpacity=".12" strokeWidth="2" strokeLinecap="round" /></svg>;
+}
+
+function CropPreview({ crop, url }: { crop: PreparedSmileCrop; url: string }) {
+  return <svg className="smile-crop-preview smile-crop-contour" viewBox={`0 0 ${crop.width} ${crop.height}`}
+    role="img" aria-label="Фрагмент для AI с контуром разрешённой области изменения">
+    <image href={url} width={crop.width} height={crop.height} />
+    <polygon points={crop.polygon.map((p) => `${p.x},${p.y}`).join(' ')}
+      fill="rgba(147,213,225,.10)" stroke="#93d5e1" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+  </svg>;
+}
+
+function QualityHints({ hints }: { hints?: readonly string[] }) {
+  if (!hints?.length) return null;
+  return <aside className="smile-quality-hints" aria-label="Рекомендации по фотографии">
+    {hints.map((hint) => <p key={hint}>{hint}</p>)}
+    <p className="smile-micro">Это подсказка по снимку. Можно продолжить с этим фото.</p>
+  </aside>;
 }
 
 function cropErrorMessage(error: unknown): string {
@@ -89,9 +106,11 @@ export function ScreenSmilePreview() {
   const [processingStage, setProcessingStage] = useState<'submitting' | 'processing'>('submitting');
   const [photoKind, setPhotoKind] = useState<'portrait' | 'cropped'>('portrait');
   const [manualBoundary, setManualBoundary] = useState<SmileCropPoint[] | null>(null);
+  const [boundarySeed, setBoundarySeed] = useState<SmileCropPoint[] | null>(null);
+  const [boundaryView, setBoundaryView] = useState<PreparedSmileCrop['region'] | null>(null);
   const [mode, setMode] = useState<SmileRehabilitationMode>('total');
-  const [shade, setShade] = useState<SmileShade>('BL1');
-  const [shape, setShape] = useState<SmileShape>('original');
+  const [shade, setShade] = useState<SmileShade>('A1');
+  const [shape, setShape] = useState<SmileShape>('natural');
   const [translucency, setTranslucency] = useState<SmileSettings['translucency']>('natural');
   const [imageResolution, setImageResolution] = useState<'1K' | '2K'>('2K');
   const [zenithMode, setZenithMode] = useState<SmileSettings['zenithMode']>('preserve');
@@ -123,7 +142,7 @@ export function ScreenSmilePreview() {
   const canGenerate = allowed && editing && !normalizing && !deleting && cropState === 'ready' &&
     Boolean(photo && crop && consent) && (zenithMode === 'preserve' || Boolean(zenithInstruction.trim()));
   const canContinue = !normalizing && !deleting && (formStep === 0 ? Boolean(photo && crop && cropState === 'ready') :
-    formStep === 3 ? zenithMode === 'preserve' || Boolean(zenithInstruction.trim()) : true);
+    formStep === 1 ? zenithMode === 'preserve' || Boolean(zenithInstruction.trim()) : true);
   const goBack = useCallback(() => {
     if (editing && formStep > 0) setFormStep((step) => step - 1);
     else leaveStudio();
@@ -256,7 +275,7 @@ export function ScreenSmilePreview() {
       if (revision !== normalizingRevision.current) return;
       setPhoto({ ...normalized, url: URL.createObjectURL(normalized.blob) });
       setCrop(null); setConsent(false); setResultUrl(''); setCropOnlyResult(false);
-      setManualBoundary(null);
+      setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null);
       setLocalSourceSaved(true); activeSource.current = null;
       rememberSmileJobId(null); setJobId(null); setPhase('editing');
       setFormStep(0);
@@ -269,12 +288,31 @@ export function ScreenSmilePreview() {
 
   function changePhotoKind(next: 'portrait' | 'cropped') {
     if (next === photoKind) return;
-    setPhotoKind(next); setManualBoundary(null); setCrop(null); setCropPreviewUrl(''); setFormStep(0);
+    setPhotoKind(next); setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setFormStep(0);
     setCropState('idle'); setCropNote(''); setConsent(false);
   }
 
   function changeBoundary() {
     setManualBoundary(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle'); setConsent(false);
+  }
+
+  function refineBoundary() {
+    // The existing manual editor uses eight convex handles. Seed them from
+    // the real detected mouth bounds, never from a guessed image centre.
+    let initial: SmileCropPoint[] | null = null;
+    if (crop) {
+      const xs = crop.polygon.map((p) => p.x - crop.offsetX + crop.region.x);
+      const ys = crop.polygon.map((p) => p.y - crop.offsetY + crop.region.y);
+      const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+      initial = Array.from({ length: 8 }, (_, i) => {
+        const angle = Math.PI + i * Math.PI / 4;
+        return { x: (left + right) / 2 + (right - left) / 2 * Math.cos(angle),
+          y: (top + bottom) / 2 + (bottom - top) / 2 * Math.sin(angle) };
+      });
+    }
+    changePhotoKind('cropped');
+    setBoundarySeed(initial);
+    setBoundaryView(crop?.region ?? null);
   }
 
   async function generate() {
@@ -296,7 +334,7 @@ export function ScreenSmilePreview() {
     let preparedId: string | null = null;
     try {
       const prepared = await prepareSmileJob(controller.signal, user.smileProvider ?? 'polza');
-      if (!prepared.rehabilitationModes?.includes(mode)) {
+      if (!prepared.rehabilitationModes?.includes(mode) || (shape === 'natural' && !prepared.shapes?.includes('natural'))) {
         await deleteSmileJob(prepared.jobId, controller.signal).catch(() => {});
         throw new SmilePreviewError('smile_update_required');
       }
@@ -347,7 +385,7 @@ export function ScreenSmilePreview() {
       rememberSmileJobId(null); setJobId(null); setPhase('editing');
       setFormStep(0);
       activeSource.current = null; setResultUrl(''); setConsent(false); setCropOnlyResult(false);
-      setManualBoundary(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle');
+      setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle');
       if (!keepPhoto) { setPhoto(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle'); }
     } catch (err) {
       if (!controller.signal.aborted) setError(smileErrorMessage(err));
@@ -429,42 +467,50 @@ export function ScreenSmilePreview() {
 
           {photo && <FormSection step="01" title="Область улыбки" hint="Подготовка начинается сразу после загрузки, независимо от режима реабилитации.">
             {photoKind === 'cropped' && <SmileCropBoundary key={photo.url} url={photo.url} width={photo.width} height={photo.height}
-              initialBoundary={manualBoundary} preparing={cropState === 'loading'} onChange={changeBoundary} onConfirm={(points) => { setConsent(false); setManualBoundary(points); }} />}
+              initialBoundary={manualBoundary ?? boundarySeed} viewRegion={boundaryView} preparing={cropState === 'loading'} onChange={changeBoundary} onConfirm={(points) => { setConsent(false); setManualBoundary(points); }} />}
             {cropState === 'loading' && <p role="status" aria-live="polite" className="smile-hint">{cropNote}</p>}
             {cropState === 'failed' && <p role="alert" className="smile-hint">{cropNote}</p>}
             {photoKind === 'portrait' && cropState !== 'loading' && <button type="button" className="smile-text-button" onClick={() => { setConsent(false); setCropAttempt((n) => n + 1); }}>Определить область заново</button>}
             {photoKind === 'portrait' && cropState === 'failed' && <button type="button" className="smile-secondary" onClick={() => changePhotoKind('cropped')}>Продолжить с обрезанной улыбкой</button>}
-            {cropState === 'ready' && <p className="smile-mask-note is-ready">{photoKind === 'portrait' ? '✓ Фрагмент улыбки подготовлен автоматически' : '✓ Подтверждённый фрагмент улыбки готов'}</p>}
+            {cropState === 'ready' && crop && <>
+              <CropPreview crop={crop} url={cropPreviewUrl} />
+              <p className="smile-mask-note is-ready">{photoKind === 'portrait' ? '✓ Фрагмент улыбки подготовлен автоматически' : '✓ Подтверждённый фрагмент улыбки готов'}</p>
+              <p className="smile-micro">Контур показывает область изменения. Проверьте, что он проходит по внутреннему краю губ. Линия на фото в AI не отправляется.</p>
+              {photoKind === 'portrait' && <button type="button" className="smile-text-button" onClick={refineBoundary}>Уточнить область</button>}
+              <QualityHints hints={crop.qualityHints} />
+            </>}
             {photoKind === 'cropped' && cropState === 'idle' && <p className="smile-micro">Подтвердите область улыбки, затем нажмите «Далее».</p>}
           </FormSection>}
           </>}
 
           {photo && formStep === 1 && <>
             <FormSection step="02" title="Вариант улыбки">
-              <div className="smile-modes" role="group" aria-label="Вариант реабилитации">{MODES.map((option) => <button type="button" key={option.id} className={mode === option.id ? 'is-selected' : ''} aria-pressed={mode === option.id} onClick={() => setMode(option.id)}><strong>{option.label}</strong><span>{option.description}</span></button>)}</div>
+              <div className="smile-modes" role="group" aria-label="Вариант реабилитации">{MODES.map((option) => <button type="button" key={option.id} className={mode === option.id ? 'is-selected' : ''} aria-pressed={mode === option.id} onClick={() => { setConsent(false); setMode(option.id); }}><strong>{option.label}</strong><span>{option.description}</span></button>)}</div>
               {mode === 'front' && <p className="smile-micro">Меняем передние зубы и клыки. Жевательные зубы просим AI сохранить.</p>}
             </FormSection>
           </>}
-          {photo && formStep === 2 && <>
-            <FormSection step="03" title="Оттенок зубов">
-              <div className="smile-palette" role="group" aria-label="Общий оттенок зубов">{SMILE_SHADES.map((option, index) => <button type="button" key={option} className={shade === option ? 'is-selected' : ''} aria-pressed={shade === option} onClick={() => setShade(option)}><span className="smile-swatch" style={{ background: SHADE_COLORS[index] }} aria-hidden="true" /><span>{option}</span></button>)}</div>
+          {photo && formStep === 1 && <>
+            <FormSection step="02" title="Оттенок зубов">
+              <div className="smile-palette" role="group" aria-label="Общий оттенок зубов">{SMILE_SHADES.map((option, index) => <button type="button" key={option} className={shade === option ? 'is-selected' : ''} aria-pressed={shade === option} onClick={() => { setConsent(false); setShade(option); }}><span className="smile-swatch" style={{ background: SHADE_COLORS[index] }} aria-hidden="true" /><span>{option}</span></button>)}</div>
               <p className="smile-micro">Один оттенок для всех изменяемых зубов. Образцы на экране условны.</p>
             </FormSection>
           </>}
-          {photo && formStep === 3 && <>
-            <FormSection step="04" title="Форма и прозрачность">
-              <div className="smile-shapes" role="group" aria-label="Форма зубов">{SHAPES.map((option) => <button type="button" key={option.id} className={shape === option.id ? 'is-selected' : ''} aria-pressed={shape === option.id} onClick={() => setShape(option.id)}><ShapeGlyph shape={option.id} /><span>{option.label}</span></button>)}</div>
-              <h3>Прозрачность режущего края</h3><div className="smile-segmented" role="group" aria-label="Прозрачность режущего края"><button type="button" className={translucency === 'none' ? 'is-selected' : ''} aria-pressed={translucency === 'none'} onClick={() => setTranslucency('none')}>Без прозрачности</button><button type="button" className={translucency === 'natural' ? 'is-selected' : ''} aria-pressed={translucency === 'natural'} onClick={() => setTranslucency('natural')}>Естественная</button></div>
+          {photo && formStep === 1 && <>
+            <FormSection step="02" title="Форма и прозрачность">
+              <div className="smile-shapes" role="group" aria-label="Форма зубов">{SHAPES.map((option) => <button type="button" key={option.id} className={shape === option.id ? 'is-selected' : ''} aria-pressed={shape === option.id} onClick={() => { setConsent(false); setShape(option.id); }}><ShapeGlyph shape={option.id} /><span>{option.label}</span></button>)}</div>
+              {shape === 'natural' && <p className="smile-micro">AI гармонизирует форму видимых коронок, сохраняя естественную текстуру. Детали внутри области рта проверьте на результате.</p>}
+              <h3>Прозрачность режущего края</h3><div className="smile-segmented" role="group" aria-label="Прозрачность режущего края"><button type="button" className={translucency === 'none' ? 'is-selected' : ''} aria-pressed={translucency === 'none'} onClick={() => { setConsent(false); setTranslucency('none'); }}>Без прозрачности</button><button type="button" className={translucency === 'natural' ? 'is-selected' : ''} aria-pressed={translucency === 'natural'} onClick={() => { setConsent(false); setTranslucency('natural'); }}>Естественная</button></div>
               <details className="smile-details"><summary>Дополнительные настройки</summary>
-                <h3>Детализация</h3><div className="smile-segmented" role="group" aria-label="Детализация генерации"><button type="button" className={imageResolution === '1K' ? 'is-selected' : ''} aria-pressed={imageResolution === '1K'} onClick={() => setImageResolution('1K')}>1K</button><button type="button" className={imageResolution === '2K' ? 'is-selected' : ''} aria-pressed={imageResolution === '2K'} onClick={() => setImageResolution('2K')}>2K</button></div>
-                <h3>Десневые зениты</h3><div className="smile-segmented" role="group" aria-label="Коррекция десневых зенитов"><button type="button" className={zenithMode === 'preserve' ? 'is-selected' : ''} aria-pressed={zenithMode === 'preserve'} onClick={() => setZenithMode('preserve')}>Сохранить</button><button type="button" className={zenithMode === 'allow' ? 'is-selected' : ''} aria-pressed={zenithMode === 'allow'} onClick={() => setZenithMode('allow')}>Разрешить коррекцию</button></div>
-                {zenithMode === 'allow' && <label className="smile-instruction">Точное указание для области улыбки<textarea maxLength={160} rows={3} value={zenithInstruction} onChange={(event) => setZenithInstruction(event.target.value)} placeholder="Опишите требуемое изменение десневого контура" required /><span className="smile-micro">{zenithInstruction.length} / 160</span></label>}
+                <h3>Детализация</h3><div className="smile-segmented" role="group" aria-label="Детализация генерации"><button type="button" className={imageResolution === '1K' ? 'is-selected' : ''} aria-pressed={imageResolution === '1K'} onClick={() => { setConsent(false); setImageResolution('1K'); }}>1K</button><button type="button" className={imageResolution === '2K' ? 'is-selected' : ''} aria-pressed={imageResolution === '2K'} onClick={() => { setConsent(false); setImageResolution('2K'); }}>2K</button></div>
+                <h3>Десневые зениты</h3><div className="smile-segmented" role="group" aria-label="Коррекция десневых зенитов"><button type="button" className={zenithMode === 'preserve' ? 'is-selected' : ''} aria-pressed={zenithMode === 'preserve'} onClick={() => { setConsent(false); setZenithMode('preserve'); }}>Сохранить</button><button type="button" className={zenithMode === 'allow' ? 'is-selected' : ''} aria-pressed={zenithMode === 'allow'} onClick={() => { setConsent(false); setZenithMode('allow'); }}>Разрешить коррекцию</button></div>
+                {zenithMode === 'allow' && <label className="smile-instruction">Точное указание для области улыбки<textarea maxLength={160} rows={3} value={zenithInstruction} onChange={(event) => { setConsent(false); setZenithInstruction(event.target.value); }} placeholder="Опишите требуемое изменение десневого контура" required /><span className="smile-micro">{zenithInstruction.length} / 160</span></label>}
               </details>
             </FormSection>
           </>}
-          {photo && formStep === 4 && <>
-            <FormSection step="05" title="Создание примерки">
-              {cropPreviewUrl && <img className="smile-crop-preview" src={cropPreviewUrl} alt="Только эта область рта будет отправлена AI" />}
+          {photo && formStep === 2 && <>
+            <FormSection step="03" title="Создание примерки">
+              {crop && cropPreviewUrl && <CropPreview crop={crop} url={cropPreviewUrl} />}
+              <QualityHints hints={crop?.qualityHints} />
               <div className="smile-summary"><span>Режим</span><strong>{MODES.find((option) => option.id === mode)?.label}</strong><span>Челюсти</span><strong>Верхняя и нижняя · только видимые зубы</strong><span>Цвет</span><strong>{shade}</strong><span>Форма</span><strong>{SHAPES.find((option) => option.id === shape)?.label}</strong></div>
               <details className="smile-details smile-privacy"><summary>На сервер — только область рта</summary><p>Для возврата к задаче исходник сохраняется только в браузере этого устройства. Он доступен для вклейки 24 часа; после этого очищается при следующем обращении к примерке. Удаление примерки очищает его сразу.</p><p>Фрагмент и результат хранятся в LabFrame зашифрованными. Внешний AI видит фрагмент; он может оставаться узнаваемым. {user.smileProvider === 'fal' ? 'Обработка — fal.ai.' : 'Обработка — Polza.ai.'} У внешнего сервиса свои условия хранения и удаления.</p></details>
               <label className="smile-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>У меня есть разрешение использовать это фото и передать показанный фрагмент улыбки внешнему AI.</span></label>

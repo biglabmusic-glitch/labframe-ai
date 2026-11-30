@@ -118,6 +118,25 @@ Deno.test('smile crop: prompts cover both jaws and protect posterior teeth in fr
   assert(legacy.includes('SECOND image'));
 });
 
+Deno.test('smile crop: natural redesign permits visible crown alignment while original remains conservative', () => {
+  for (const rehabilitationMode of ['total', 'front'] as const) {
+    const natural = validateSmileSettings({ ...SETTINGS, rehabilitationMode, shade: 'A1', shape: 'natural', imageResolution: '2K' });
+    assertEquals(natural.shape, 'natural');
+    const prompt = buildSmilePrompt(natural);
+    assert(prompt.includes('AESTHETIC REDESIGN'));
+    assert(prompt.includes('Apparent crown alignment and small tooth-to-tooth gaps may improve'));
+    assert(prompt.includes('jaw position, gingival attachment points and the existing mouth opening are fixed'));
+    assert(prompt.includes('GINGIVA LOCKED'));
+    assert(!prompt.includes('Preserve the existing tooth positions and occlusion'));
+    assert(!prompt.includes('Retain the original individual crown shapes'));
+    if (rehabilitationMode === 'front') assert(prompt.includes('ALL premolars and molars on BOTH sides of BOTH jaws must keep their original shade, shape, texture and positions'));
+    const original = buildSmilePrompt({ ...natural, shape: 'original' });
+    assert(original.includes('Preserve the existing tooth positions and occlusion'));
+    assert(original.includes('Retain the original individual crown shapes'));
+  }
+  assertThrows(() => validateSmileSettings({ ...SETTINGS, shape: 'natural' }), SmileError);
+});
+
 Deno.test('smile: JPEG ответа провайдера конвертируется в защищённый PNG', async () => {
   const { sourceBytes, maskBytes, source } = await fixture();
   const inputs = await decodeSmileInputs(sourceBytes, maskBytes);
@@ -295,6 +314,28 @@ Deno.test('smile crop: Polza receives one mouth image and semantic scope, never 
   }
 });
 
+Deno.test('smile: native Polza model payload follows the provider parameter catalog', async () => {
+  for (const model of ['google/gemini-3.1-flash-image', 'openai/gpt-5.4-image-2']) {
+    let calls = 0;
+    await createSmileTask({
+      apiKey: 'fixture', model, settings: { ...SETTINGS, imageResolution: '2K' }, signal: AbortSignal.timeout(2000),
+      photoData: 'data:image/png;base64,YQ==', maskData: 'data:image/png;base64,YQ==',
+      fetcher: ((_url, init) => {
+        calls++;
+        const body = JSON.parse(String(init?.body));
+        assertEquals(body.model, model);
+        assertEquals(body.input.output_format, undefined);
+        assertEquals(body.input.image_resolution, '2K');
+        assertEquals(body.input.aspect_ratio, '16:9');
+        assertEquals(body.input.max_images, model.startsWith('google/') ? 1 : undefined);
+        assertEquals(body.provider.allow_fallbacks, false);
+        return Promise.resolve(Response.json({ id: 'aig_native', status: 'processing' }));
+      }) as typeof fetch,
+    });
+    assertEquals(calls, 1);
+  }
+});
+
 Deno.test('smile: acknowledgement is persisted before a failing result download, without resubmission', async () => {
   let acknowledged = '', submissions = 0, downloads = 0;
   await assertRejects(() => createSmileTask({
@@ -312,7 +353,75 @@ Deno.test('smile: acknowledgement is persisted before a failing result download,
       return Promise.resolve(new Response(null, { status: 503 }));
     }) as typeof fetch,
   }), SmileError);
-  assertEquals(acknowledged, 'aig_saved'); assertEquals(submissions, 1); assertEquals(downloads, 1);
+  assertEquals(acknowledged, 'aig_saved'); assertEquals(submissions, 1); assertEquals(downloads, 2);
+});
+
+Deno.test('smile: Polza CDN retries the same paid image with fresh HTTP/1 clients after network/body failure', async () => {
+  for (const failure of ['network', 'body', 'http'] as const) {
+    let submissions = 0, downloads = 0, clients = 0, closed = 0, accepted = false;
+    const task = await createSmileTask({
+      apiKey: 'fixture', model: 'fixture', settings: SETTINGS, signal: AbortSignal.timeout(2000),
+      photoData: 'data:image/png;base64,YQ==', maskData: 'data:image/png;base64,YQ==',
+      onAccepted: () => { accepted = true; return Promise.resolve(); },
+      downloadClient: () => { clients++; return { close() { closed++; } } as Deno.HttpClient; },
+      fetcher: (async (url, init) => {
+        if (init?.method === 'POST') {
+          submissions++;
+          return Response.json({ id: 'aig_saved', status: 'completed', output: { url: 'https://s3.polza.ai/result.png' } });
+        }
+        assert(accepted);
+        assertEquals(String(url), 'https://s3.polza.ai/result.png');
+        assertEquals(init?.headers, undefined); // Never send the API key to the file host.
+        assertEquals(init?.redirect, 'error');
+        assert(Boolean((init as RequestInit & { client?: Deno.HttpClient }).client));
+        downloads++;
+        if (downloads === 1) {
+          if (failure === 'network') throw new TypeError('fixture network interruption');
+          if (failure === 'http') return new Response(null, { status: 503 });
+          return new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('fixture interrupted body')); } }));
+        }
+        return new Response(new Uint8Array([1, 2, 3]));
+      }) as typeof fetch,
+    });
+    assertEquals(task.status, 'done');
+    if (task.status === 'done') assertEquals(task.image, new Uint8Array([1, 2, 3]));
+    assertEquals([submissions, downloads, clients, closed], [1, 2, 2, 2]);
+  }
+});
+
+Deno.test('smile: cancelled provider tasks and nondefault result ports cannot reach image download', async () => {
+  for (const result of [{ status: 'cancelled' }, { status: 'canceled' }, { data: { url: 'https://s3.polza.ai:8443/result.png' } }]) {
+    let calls = 0;
+    await assertRejects(() => createSmileTask({
+      apiKey: 'fixture', model: 'fixture', settings: SETTINGS, signal: AbortSignal.timeout(2000),
+      photoData: 'data:image/png;base64,YQ==', maskData: 'data:image/png;base64,YQ==',
+      fetcher: (() => { calls++; return Promise.resolve(Response.json(result)); }) as typeof fetch,
+    }), SmileError);
+    assertEquals(calls, 1);
+  }
+});
+
+Deno.test('smile: oversized CDN output and caller cancellation never retry the image GET', async () => {
+  for (const failure of ['oversized', 'cancelled'] as const) {
+    const controller = new AbortController();
+    let submissions = 0, downloads = 0, closed = 0;
+    const error = await assertRejects(() => createSmileTask({
+      apiKey: 'fixture', model: 'fixture', settings: SETTINGS, signal: controller.signal,
+      photoData: 'data:image/png;base64,YQ==', maskData: 'data:image/png;base64,YQ==',
+      downloadClient: () => ({ close() { closed++; } }) as Deno.HttpClient,
+      fetcher: (async (_url, init) => {
+        if (init?.method === 'POST') {
+          submissions++;
+          return Response.json({ id: 'aig_saved', status: 'completed', data: { url: 'https://s3.polza.ai/result.png' } });
+        }
+        downloads++;
+        if (failure === 'cancelled') { controller.abort(); throw new DOMException('fixture cancellation', 'AbortError'); }
+        return new Response(new Uint8Array([1]), { headers: { 'content-length': String(21 * 1024 * 1024) } });
+      }) as typeof fetch,
+    }), SmileError);
+    assertEquals(error.code, failure === 'oversized' ? 'image_too_large' : 'timeout');
+    assertEquals([submissions, downloads, closed], [1, 1, 1]);
+  }
 });
 
 Deno.test('smile: explicit provider rejection differs from an unacknowledged network failure', async () => {

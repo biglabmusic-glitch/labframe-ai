@@ -49,6 +49,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   let providerOutput = '';
   const providerRequests: { input: { images: { type: string; data: string }[]; prompt: string } }[] = [];
   let beforeObjectInsert: ((path: string, bytes: Uint8Array) => Promise<void>) | undefined;
+  let afterObjectList: ((prefix: string) => Promise<void>) | undefined;
   const work: Promise<unknown>[] = [];
   const runtime = globalThis as unknown as { EdgeRuntime?: { waitUntil: (promise: Promise<unknown>) => void } };
   const previousRuntime = runtime.EdgeRuntime;
@@ -70,7 +71,9 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
     if (url.origin === origin && url.pathname === '/storage/v1/bucket/photos') return Response.json({ id: 'photos', name: 'photos', public: bucketPublic });
     if (url.origin === origin && url.pathname === '/storage/v1/object/list/photos') {
       const { prefix } = await request.json();
-      return Response.json([...objects.keys()].filter((path) => path.startsWith(`${prefix}/`)).map((path) => ({ name: path.slice(prefix.length + 1) })));
+      const files = [...objects.keys()].filter((path) => path.startsWith(`${prefix}/`)).map((path) => ({ name: path.slice(prefix.length + 1) }));
+      await afterObjectList?.(prefix);
+      return Response.json(files);
     }
     if (url.origin === origin && url.pathname === '/storage/v1/object/photos' && request.method === 'DELETE') {
       const { prefixes } = await request.json();
@@ -144,13 +147,14 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       assertEquals(providerCalls, 0);
       assertEquals(objects.size, 0);
     });
-    let prepared: { jobId: string; photo: { path: string }; mask: { path: string }; rehabilitationModes: string[]; encryption: { algorithm: 'AES-GCM'; key: string } };
+    let prepared: { jobId: string; photo: { path: string }; mask: { path: string }; rehabilitationModes: string[]; shapes: string[]; encryption: { algorithm: 'AES-GCM'; key: string } };
     await test.step('an invited tester prepares an encrypted private job', async () => {
       const response = await call(102, { action: 'prepare', consent: true });
       assertEquals(response.status, 200);
       assertEquals(response.headers.get('cache-control'), 'no-store');
       prepared = await response.json();
       assertEquals(prepared.rehabilitationModes, ['total', 'front']);
+      assertEquals(prepared.shapes, ['natural', 'original', 'square', 'triangular', 'rounded']);
       assert(prepared.photo.path.endsWith('/source.enc'));
       assert(prepared.mask.path.endsWith('/mask.enc'));
       assertEquals(atob(prepared.encryption.key).length, 32);
@@ -368,6 +372,80 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
         assertEquals(providerCalls, callsBefore + 1, 'recovery never creates a second generation');
       }
       providerSubmissionMode = 'pending';
+    });
+    await test.step('a stale recovery cannot erase an acknowledgement or a completed manifest', async () => {
+      for (const terminal of [false, true]) {
+        providerReady = false;
+        const job = await (await call(102, { action: 'prepare', consent: true })).json();
+        const photo = new Image(64, 64).fill(0xaabbccff), mask = new Image(64, 64).fill(0x000000ff);
+        for (let y = 40; y < 46; y++) for (let x = 20; x < 32; x++) mask.setPixelAt(x + 1, y + 1, 0xffffffff);
+        for (const [kind, image, path] of [['photo', photo, job.photo.path], ['mask', mask, job.mask.path]] as const) {
+          const cipher = await encryptSmileImage(new Blob([copiedBuffer(await image.encode())]), job.encryption, job.jobId, kind);
+          objects.set(path, new Uint8Array(await cipher.arrayBuffer()));
+        }
+        const base = `102/smile-pilot/${job.jobId}`, manifestPath = `${base}/manifest.json`;
+        let generationReached!: () => void, releaseGeneration!: () => void;
+        let recoveryReached!: () => void, releaseRecovery!: () => void;
+        const generationPaused = new Promise<void>((resolve) => { generationReached = resolve; });
+        const generationReleased = new Promise<void>((resolve) => { releaseGeneration = resolve; });
+        const recoveryPaused = new Promise<void>((resolve) => { recoveryReached = resolve; });
+        const recoveryReleased = new Promise<void>((resolve) => { releaseRecovery = resolve; });
+        const waitFor = async (promise: Promise<void>) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([promise, new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('recovery race barrier not reached')), 2000);
+            })]);
+          } finally { clearTimeout(timer); }
+        };
+        let writePaused = false, listPaused = false;
+        beforeObjectInsert = async (path, bytes) => {
+          if (!writePaused && path === manifestPath && JSON.parse(new TextDecoder().decode(bytes)).status === 'processing') {
+            // The atomic running marker exists, but this request has not yet
+            // replaced prepared. Another status request can read that old state.
+            writePaused = true; generationReached(); await generationReleased;
+          }
+        };
+        const callsBefore = providerCalls;
+        const generating = call(102, { action: 'generate', jobId: job.jobId, settings: {
+          teeth: [11], shades: { '11': 'A1' }, shape: 'original', zenithMode: 'preserve', translucency: 'natural',
+        } });
+        let staleStatus: Promise<Response> | undefined;
+        try {
+          await waitFor(generationPaused);
+          afterObjectList = async (prefix) => {
+            if (!listPaused && prefix === base) {
+              // Snapshot contains running.json, but no result. Hold this stale
+              // recovery until the actual worker persists its acknowledgement.
+              listPaused = true; recoveryReached(); await recoveryReleased;
+            }
+          };
+          staleStatus = call(102, { action: 'status', jobId: job.jobId });
+          await waitFor(recoveryPaused);
+          releaseGeneration();
+          assertEquals((await generating).status, 200);
+          await Promise.all(work);
+          assertEquals(JSON.parse(new TextDecoder().decode(objects.get(manifestPath))).providerId, 'aig_fixture');
+          if (terminal) {
+            providerReady = true;
+            assertEquals((await (await call(102, { action: 'status', jobId: job.jobId })).json()).status, 'done');
+          }
+          releaseRecovery();
+          assertEquals((await staleStatus).status, 200);
+          const durable = JSON.parse(new TextDecoder().decode(objects.get(manifestPath)));
+          assertEquals(durable.providerId, 'aig_fixture', 'a stale status read cannot discard the paid task ID');
+          assertEquals(durable.status, terminal ? 'done' : 'processing', 'a stale status read cannot replace terminal state');
+          providerReady = true;
+          assertEquals((await (await call(102, { action: 'status', jobId: job.jobId })).json()).status, 'done');
+          assertEquals(providerCalls, callsBefore + 1, 'recovery keeps polling the original task');
+          assertEquals((await call(102, { action: 'delete', jobId: job.jobId })).status, 200);
+        } finally {
+          releaseGeneration(); releaseRecovery();
+          beforeObjectInsert = undefined; afterObjectList = undefined;
+          await generating;
+          await staleStatus;
+        }
+      }
     });
   } finally {
     globalThis.fetch = originalFetch;
