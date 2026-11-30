@@ -1,29 +1,22 @@
-import { useRef, useState, type PointerEvent } from 'react';
-import { locateManualSmileCrop, type SmileCropPoint } from '../lib/smile-crop-geometry';
+import { useRef, type PointerEvent } from 'react';
+import type { SmileCropPoint } from '../lib/smile-crop-geometry';
 
 interface Props {
-  url: string; width: number; height: number; preparing: boolean;
+  url: string; width: number; height: number; valid: boolean;
   viewRegion?: { x: number; y: number; width: number; height: number } | null;
-  initialBoundary?: readonly SmileCropPoint[] | null;
-  onChange: () => void; onConfirm: (points: SmileCropPoint[]) => void;
+  points: SmileCropPoint[];
+  onChange: (points: SmileCropPoint[]) => void;
 }
 const LABELS = ['Левый край', 'Верхний левый край', 'Верхний центр', 'Верхний правый край',
   'Правый край', 'Нижний правый край', 'Нижний центр', 'Нижний левый край'];
 
-export function SmileCropBoundary({ url, width, height, preparing, initialBoundary, viewRegion, onChange, onConfirm }: Props) {
+export function SmileCropBoundary({ url, width, height, valid, points, viewRegion, onChange }: Props) {
   // Zoom changes only the local viewport; all handles remain in source pixels.
   const view = viewRegion ?? { x: 0, y: 0, width, height };
-  const [points, setPoints] = useState<SmileCropPoint[]>(() => initialBoundary?.map((p) => ({ ...p })) ?? Array.from({ length: 8 }, (_, i) => {
-    const angle = Math.PI + i * Math.PI / 4;
-    return { x: width * (0.5 + 0.32 * Math.cos(angle)), y: height * (0.52 + 0.18 * Math.sin(angle)) };
-  }));
   const drag = useRef<{ id: number; index: number; x: number; y: number; points: SmileCropPoint[] } | null>(null);
-  let valid = true;
-  try { locateManualSmileCrop(width, height, points); } catch { valid = false; }
   const radius = Math.max(view.width / 40, 6);
   const move = (index: number, x: number, y: number) => {
-    onChange();
-    setPoints((old) => old.map((p, i) => i === index ? {
+    onChange(points.map((p, i) => i === index ? {
       x: Math.max(view.x, Math.min(view.x + view.width, x)), y: Math.max(view.y, Math.min(view.y + view.height, y)),
     } : p));
   };
@@ -47,7 +40,7 @@ export function SmileCropBoundary({ url, width, height, preparing, initialBounda
     else {
       const dx = Math.max(view.x - Math.min(...active.points.map((v) => v.x)), Math.min(view.x + view.width - Math.max(...active.points.map((v) => v.x)), p.x - active.x));
       const dy = Math.max(view.y - Math.min(...active.points.map((v) => v.y)), Math.min(view.y + view.height - Math.max(...active.points.map((v) => v.y)), p.y - active.y));
-      onChange(); setPoints(active.points.map((v) => ({ x: v.x + dx, y: v.y + dy })));
+      onChange(active.points.map((v) => ({ x: v.x + dx, y: v.y + dy })));
     }
   }
   return <div className="smile-boundary-editor">
@@ -69,8 +62,5 @@ export function SmileCropBoundary({ url, width, height, preparing, initialBounda
         <circle cx={p.x} cy={p.y} r={radius} fill="#93d5e1" stroke="#0f1221" strokeWidth={radius / 4} pointerEvents="none" /></g>)}
     </svg>
     {!valid && <p role="alert" className="smile-hint">Раздвиньте точки: нужен широкий контур рта без пересечений.</p>}
-    <button type="button" className="smile-secondary" disabled={!valid || preparing} onClick={() => onConfirm(points.map((p) => ({ ...p })))}>
-      {preparing ? 'Подготавливаем фрагмент…' : 'Подтвердить область улыбки'}
-    </button>
   </div>;
 }

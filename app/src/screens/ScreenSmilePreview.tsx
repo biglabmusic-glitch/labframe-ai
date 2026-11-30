@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Screen } from '../components/Screen';
 import { SmileCropBoundary } from '../components/SmileCropBoundary';
+import { SmileSelfieCamera } from '../components/SmileSelfieCamera';
 import { SmileProgress } from '../components/SmileProgress';
 import { StepBadge } from '../components/StepBadge';
 import type { PreparedSmileCrop } from '../lib/smile-crop';
-import type { SmileCropPoint } from '../lib/smile-crop-geometry';
+import { locateManualSmileCrop, type SmileCropPoint } from '../lib/smile-crop-geometry';
 import {
   deleteSmileLocalSource, isSmileCropJob, loadSmileLocalSource,
   markSmileCropJob, saveSmileLocalSource,
@@ -27,7 +28,7 @@ type LocalSource = { jobId: string; photo: NormalizedSmilePhoto; crop: PreparedS
 const POLL_LIMIT_MS = 12 * 60_000;
 const PROGRESS_STAGES = ['Подготовка и загрузка', 'Обработка улыбки', 'Сохранение результата'];
 const FORM_STEPS = [
-  { title: 'Фото улыбки', hint: 'Загрузите портрет или обрезанную улыбку. Подготовим область рта сразу на устройстве.' },
+  { title: 'Фото улыбки', hint: 'Сделайте селфи или выберите фото. Улыбку на лице найдём автоматически.' },
   { title: 'Настройки улыбки', hint: 'Начните с естественной улыбки в оттенке A1 или настройте свой вариант.' },
   { title: 'Проверка и запуск', hint: 'Проверьте настройки и фрагмент улыбки, затем создайте примерку.' },
 ];
@@ -84,9 +85,9 @@ function QualityHints({ hints }: { hints?: readonly string[] }) {
 function cropErrorMessage(error: unknown): string {
   const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
   if (code === 'multiple_faces') return 'На фото несколько лиц. Выберите отдельный портрет человека с открытой улыбкой.';
-  if (code === 'no_face') return 'Не удалось найти улыбку автоматически. Если на фото только рот, выберите «Обрезанная улыбка» и подтвердите область.';
+  if (code === 'no_face') return 'Не удалось распознать лицо. Выберите портрет с открытой улыбкой или укажите область на снимке рта.';
   if (code === 'mouth_closed') return 'Зубы почти не видны. Выберите фото с открытой улыбкой.';
-  if (code === 'mouth_too_small') return 'Улыбка слишком мелкая. Выберите более крупное и чёткое фото.';
+  if (code === 'mouth_too_small') return 'Улыбка слишком мелкая. Поднесите камеру ближе и переснимите или выберите более крупный портрет.';
   if (code === 'output_dimensions') return 'Размер ответа не совпал с фрагментом улыбки. Вклейка остановлена; исходное фото сохранено.';
   return 'Не удалось подготовить фрагмент улыбки на этом устройстве. Повторите определение области или выберите другое фото.';
 }
@@ -97,6 +98,7 @@ export function ScreenSmilePreview() {
   const leaveStudio = useCallback(() => history.length > 1 ? back() : reset('home'), [history.length, back, reset]);
 
   const [photo, setPhoto] = useState<Photo | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [formStep, setFormStep] = useState(0);
   const stepHeading = useRef<HTMLHeadingElement>(null);
   const [normalizing, setNormalizing] = useState(false);
@@ -106,7 +108,7 @@ export function ScreenSmilePreview() {
   const [processingStage, setProcessingStage] = useState<'submitting' | 'processing'>('submitting');
   const [photoKind, setPhotoKind] = useState<'portrait' | 'cropped'>('portrait');
   const [manualBoundary, setManualBoundary] = useState<SmileCropPoint[] | null>(null);
-  const [boundarySeed, setBoundarySeed] = useState<SmileCropPoint[] | null>(null);
+  const [boundaryDraft, setBoundaryDraft] = useState<SmileCropPoint[] | null>(null);
   const [boundaryView, setBoundaryView] = useState<PreparedSmileCrop['region'] | null>(null);
   const [mode, setMode] = useState<SmileRehabilitationMode>('total');
   const [shade, setShade] = useState<SmileShade>('A1');
@@ -134,6 +136,7 @@ export function ScreenSmilePreview() {
   const submitController = useRef<AbortController | null>(null);
   const normalizingRevision = useRef(0);
   const cropRevision = useRef(0);
+  const advanceAfterCrop = useRef(false);
   const activeSource = useRef<LocalSource | null>(null);
   const submitting = useRef(false);
   const allowed = Boolean(user.canSmilePreview) && isSmilePreviewReady();
@@ -141,21 +144,33 @@ export function ScreenSmilePreview() {
   const editing = phase === 'editing';
   const canGenerate = allowed && editing && !normalizing && !deleting && cropState === 'ready' &&
     Boolean(photo && crop && consent) && (zenithMode === 'preserve' || Boolean(zenithInstruction.trim()));
-  const canContinue = !normalizing && !deleting && (formStep === 0 ? Boolean(photo && crop && cropState === 'ready') :
+  let validDraft = false;
+  if (photo && boundaryDraft && photoKind === 'cropped') {
+    try { locateManualSmileCrop(photo.width, photo.height, boundaryDraft); validDraft = true; } catch { /* editor displays guidance */ }
+  }
+  const canContinue = !cameraOpen && !normalizing && !deleting && (formStep === 0 ? Boolean(photo && cropState !== 'loading' && ((crop && cropState === 'ready') || validDraft)) :
     formStep === 1 ? zenithMode === 'preserve' || Boolean(zenithInstruction.trim()) : true);
   const goBack = useCallback(() => {
-    if (editing && formStep > 0) setFormStep((step) => step - 1);
+    if (cameraOpen) setCameraOpen(false);
+    else if (editing && formStep > 0) setFormStep((step) => step - 1);
     else leaveStudio();
-  }, [editing, formStep, leaveStudio]);
+  }, [cameraOpen, editing, formStep, leaveStudio]);
   useBackButton(goBack);
-  useMainButton(balanceLoaded && allowed && editing ? {
+  useMainButton(balanceLoaded && allowed && editing && !cameraOpen ? {
     text: formStep === FORM_STEPS.length - 1 ? 'Создать примерку' : normalizing ? 'Подготавливаем фото…' :
       formStep === 0 && cropState === 'loading' ? 'Подготавливаем область…' : 'Далее',
     enabled: formStep === FORM_STEPS.length - 1 ? canGenerate : canContinue,
     progress: normalizing || (formStep === 0 && cropState === 'loading'),
     onClick: () => {
       if (formStep === FORM_STEPS.length - 1) { void generate(); return; }
-      if (canContinue) setFormStep((step) => Math.min(FORM_STEPS.length - 1, step + 1));
+      if (!canContinue) return;
+      if (formStep === 0 && photoKind === 'cropped' && !crop && boundaryDraft) {
+        advanceAfterCrop.current = true;
+        setManualBoundary([...boundaryDraft]);
+        setCropState('loading');
+      } else {
+        setFormStep(Math.min(FORM_STEPS.length - 1, formStep + 1));
+      }
     },
   } : null);
 
@@ -174,12 +189,15 @@ export function ScreenSmilePreview() {
     if (!photo || !editing) return;
     if (photoKind === 'cropped' && !manualBoundary) {
       setCrop(null); setCropPreviewUrl(''); setCropState('idle');
-      setCropNote('Подтвердите область улыбки на обрезанном снимке.');
+      setCropNote('');
       return;
     }
     const controller = new AbortController(), revision = ++cropRevision.current;
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 45_000);
+    const timer = setTimeout(() => {
+      controller.abort();
+      advanceAfterCrop.current = false;
+      setCropState('failed'); setCropNote('Поиск занял слишком много времени. Повторите попытку или укажите область улыбки вручную.');
+    }, 45_000);
     setCrop(null); setCropPreviewUrl(''); setCropState('loading');
     setCropNote(photoKind === 'cropped' ? 'Готовим подтверждённый фрагмент улыбки на устройстве.' : 'Находим улыбку на устройстве. Полное фото никуда не отправляется.');
     void import('../lib/smile-crop').then((module) => photoKind === 'cropped' && manualBoundary
@@ -188,8 +206,13 @@ export function ScreenSmilePreview() {
       if (controller.signal.aborted || cropRevision.current !== revision) return;
       setCrop(prepared); setCropPreviewUrl(URL.createObjectURL(prepared.photo));
       setCropState('ready'); setCropNote('');
+      if (advanceAfterCrop.current) {
+        advanceAfterCrop.current = false;
+        setFormStep(1);
+      }
     }).catch((err) => {
-      if (cropRevision.current !== revision || (controller.signal.aborted && !timedOut)) return;
+      if (cropRevision.current !== revision || controller.signal.aborted) return;
+      advanceAfterCrop.current = false;
       setCrop(null); setCropState('failed'); setCropNote(cropErrorMessage(err));
     }).finally(() => clearTimeout(timer));
     return () => { cropRevision.current++; controller.abort(); clearTimeout(timer); };
@@ -264,18 +287,20 @@ export function ScreenSmilePreview() {
     return () => { controller.abort(); clearTimeout(wake); stopWait?.(); };
   }, [allowed, phase, jobId]);
 
-  async function pickPhoto(file: File | undefined) {
+  async function pickPhoto(file: Blob | undefined, reflectHorizontally = false) {
     if (!file || busy) return;
     const revision = ++normalizingRevision.current;
-    setNormalizing(true); setPhotoProgress(0); setError('');
+    advanceAfterCrop.current = false;
+    setCameraOpen(false); setNormalizing(true); setPhotoProgress(0); setError('');
     try {
       const normalized = await normalizeSmilePhoto(file, (value) => {
         if (revision === normalizingRevision.current) setPhotoProgress(value);
-      });
+      }, reflectHorizontally);
       if (revision !== normalizingRevision.current) return;
       setPhoto({ ...normalized, url: URL.createObjectURL(normalized.blob) });
       setCrop(null); setConsent(false); setResultUrl(''); setCropOnlyResult(false);
-      setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null);
+      setPhotoKind('portrait'); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null);
+      setCropPreviewUrl(''); setCropState('loading');
       setLocalSourceSaved(true); activeSource.current = null;
       rememberSmileJobId(null); setJobId(null); setPhase('editing');
       setFormStep(0);
@@ -288,30 +313,31 @@ export function ScreenSmilePreview() {
 
   function changePhotoKind(next: 'portrait' | 'cropped') {
     if (next === photoKind) return;
-    setPhotoKind(next); setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setFormStep(0);
+    advanceAfterCrop.current = false;
+    setPhotoKind(next); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setFormStep(0);
     setCropState('idle'); setCropNote(''); setConsent(false);
   }
 
-  function changeBoundary() {
+  function changeBoundary(points: SmileCropPoint[]) {
+    advanceAfterCrop.current = false; setBoundaryDraft(points);
     setManualBoundary(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle'); setConsent(false);
   }
 
   function refineBoundary() {
-    // The existing manual editor uses eight convex handles. Seed them from
-    // the real detected mouth bounds, never from a guessed image centre.
-    let initial: SmileCropPoint[] | null = null;
+    if (!photo) return;
+    let left = photo.width * 0.18, right = photo.width * 0.82;
+    let top = photo.height * 0.34, bottom = photo.height * 0.7;
     if (crop) {
       const xs = crop.polygon.map((p) => p.x - crop.offsetX + crop.region.x);
       const ys = crop.polygon.map((p) => p.y - crop.offsetY + crop.region.y);
-      const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
-      initial = Array.from({ length: 8 }, (_, i) => {
-        const angle = Math.PI + i * Math.PI / 4;
-        return { x: (left + right) / 2 + (right - left) / 2 * Math.cos(angle),
-          y: (top + bottom) / 2 + (bottom - top) / 2 * Math.sin(angle) };
-      });
+      left = Math.min(...xs); right = Math.max(...xs); top = Math.min(...ys); bottom = Math.max(...ys);
     }
     changePhotoKind('cropped');
-    setBoundarySeed(initial);
+    setBoundaryDraft(Array.from({ length: 8 }, (_, i) => {
+      const angle = Math.PI + i * Math.PI / 4;
+      return { x: (left + right) / 2 + (right - left) / 2 * Math.cos(angle),
+        y: (top + bottom) / 2 + (bottom - top) / 2 * Math.sin(angle) };
+    }));
     setBoundaryView(crop?.region ?? null);
   }
 
@@ -385,7 +411,8 @@ export function ScreenSmilePreview() {
       rememberSmileJobId(null); setJobId(null); setPhase('editing');
       setFormStep(0);
       activeSource.current = null; setResultUrl(''); setConsent(false); setCropOnlyResult(false);
-      setManualBoundary(null); setBoundarySeed(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle');
+      advanceAfterCrop.current = false;
+      setPhotoKind('portrait'); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle');
       if (!keepPhoto) { setPhoto(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle'); }
     } catch (err) {
       if (!controller.signal.aborted) setError(smileErrorMessage(err));
@@ -451,35 +478,36 @@ export function ScreenSmilePreview() {
 
         {editing && <>
           {formStep === 0 && <>
-          <FormSection step="01" title="Начнём с фотографии" hint="Подойдёт портрет или уже обрезанное фото улыбки. Видимые зубы должны быть чёткими.">
-            <div className="smile-photo-kinds" role="group" aria-label="Вид фотографии">
-              <button type="button" className={photoKind === 'portrait' ? 'is-selected' : ''} aria-pressed={photoKind === 'portrait'} onClick={() => changePhotoKind('portrait')}><strong>Портрет</strong><span>Найдём рот автоматически на устройстве</span></button>
-              <button type="button" className={photoKind === 'cropped' ? 'is-selected' : ''} aria-pressed={photoKind === 'cropped'} onClick={() => changePhotoKind('cropped')}><strong>Обрезанная улыбка</strong><span>Фото рта без полного лица</span></button>
-            </div>
+          <FormSection step="01" title="Начнём с фотографии">
+            {cameraOpen ? <SmileSelfieCamera onCapture={(file) => void pickPhoto(file)} onClose={() => setCameraOpen(false)} /> : <>
             <input ref={fileInput} className="smile-file-input" type="file" accept="image/*" onChange={(event) => { void pickPhoto(event.target.files?.[0]); event.target.value = ''; }} disabled={normalizing} aria-label="Выбрать фотографию пациента" />
             {normalizing && <div className="smile-photo-progress" role="status"><SmileProgress value={photoProgress} label="Подготовка фото" /></div>}
             <button type="button" className={'smile-upload' + (photo ? ' has-photo' : '')} onClick={() => fileInput.current?.click()} disabled={normalizing}>
               {photo ? <><img src={photo.url} alt="Исходное фото, которое остаётся на устройстве" /><span className="smile-upload-overlay">Заменить фото ↗</span></> : <><span className="smile-upload-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" strokeWidth="1.5" /><circle cx="8.5" cy="8.5" r="1.5" fill="currentColor" /><path d="m4 17 5-5 4 4 3-3 5 5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg></span><strong>{normalizing ? 'Подготавливаем фото…' : 'Выбрать фотографию'}</strong><span>Открытая улыбка, хороший свет, зубы в фокусе</span><span className="smile-upload-formats mono">JPEG / PNG · до 20 МБ</span></>}
             </button>
             {photo && <p className="smile-photo-meta mono">PNG · {photo.width} × {photo.height} · {(photo.blob.size / 1024 / 1024).toFixed(1)} МБ</p>}
-            {!photo && <p className="smile-micro">{photoKind === 'portrait' ? 'Полное фото остаётся на устройстве. Для AI автоматически подготовим только область рта.' : 'Полное лицо не требуется. После загрузки подтвердите область улыбки.'}</p>}
+            <button type="button" className="smile-secondary" disabled={normalizing} onClick={() => { advanceAfterCrop.current = false; setCameraOpen(true); }}>Сделать селфи</button>
+            {photo && <button type="button" className="smile-text-button" disabled={normalizing} onClick={() => void pickPhoto(photo.blob, true)}>Отразить по горизонтали</button>}
+            <p className="smile-micro">Полное фото остаётся на устройстве.</p>
+            </>}
           </FormSection>
 
-          {photo && <FormSection step="01" title="Область улыбки" hint="Подготовка начинается сразу после загрузки, независимо от режима реабилитации.">
-            {photoKind === 'cropped' && <SmileCropBoundary key={photo.url} url={photo.url} width={photo.width} height={photo.height}
-              initialBoundary={manualBoundary ?? boundarySeed} viewRegion={boundaryView} preparing={cropState === 'loading'} onChange={changeBoundary} onConfirm={(points) => { setConsent(false); setManualBoundary(points); }} />}
+          {photo && !cameraOpen && !normalizing && <FormSection step="01" title="Область улыбки">
+            {photoKind === 'cropped' && boundaryDraft && <SmileCropBoundary url={photo.url} width={photo.width} height={photo.height}
+              points={boundaryDraft} valid={validDraft} viewRegion={boundaryView} onChange={changeBoundary} />}
             {cropState === 'loading' && <p role="status" aria-live="polite" className="smile-hint">{cropNote}</p>}
             {cropState === 'failed' && <p role="alert" className="smile-hint">{cropNote}</p>}
-            {photoKind === 'portrait' && cropState !== 'loading' && <button type="button" className="smile-text-button" onClick={() => { setConsent(false); setCropAttempt((n) => n + 1); }}>Определить область заново</button>}
-            {photoKind === 'portrait' && cropState === 'failed' && <button type="button" className="smile-secondary" onClick={() => changePhotoKind('cropped')}>Продолжить с обрезанной улыбкой</button>}
+            {photoKind === 'portrait' && cropState === 'failed' && <button type="button" className="smile-secondary" onClick={() => { setConsent(false); setCropAttempt((n) => n + 1); }}>Повторить поиск улыбки</button>}
+            {photoKind === 'portrait' && cropState !== 'ready' && <button type="button" className="smile-text-button" onClick={refineBoundary}>Указать область вручную</button>}
+            {photoKind === 'cropped' && <button type="button" className="smile-text-button" onClick={() => changePhotoKind('portrait')}>Вернуться к автопоиску</button>}
             {cropState === 'ready' && crop && <>
               <CropPreview crop={crop} url={cropPreviewUrl} />
               <p className="smile-mask-note is-ready">{photoKind === 'portrait' ? '✓ Фрагмент улыбки подготовлен автоматически' : '✓ Подтверждённый фрагмент улыбки готов'}</p>
-              <p className="smile-micro">Контур показывает область изменения. Проверьте, что он проходит по внутреннему краю губ. Линия на фото в AI не отправляется.</p>
+              <p className="smile-micro">Если область подходит, нажмите «Далее».</p>
               {photoKind === 'portrait' && <button type="button" className="smile-text-button" onClick={refineBoundary}>Уточнить область</button>}
               <QualityHints hints={crop.qualityHints} />
             </>}
-            {photoKind === 'cropped' && cropState === 'idle' && <p className="smile-micro">Подтвердите область улыбки, затем нажмите «Далее».</p>}
+            {photoKind === 'cropped' && cropState === 'idle' && validDraft && <p className="smile-micro">Нажмите «Далее», чтобы использовать этот контур.</p>}
           </FormSection>}
           </>}
 

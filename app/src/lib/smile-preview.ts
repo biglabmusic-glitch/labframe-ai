@@ -200,7 +200,8 @@ export async function loadSmileResultBlob(result: SmileJobStatus, signal?: Abort
 }
 
 /** Local cropping and final composition use these exact pixels, after orientation and resizing. */
-export async function normalizeSmilePhoto(file: File, onProgress?: (value: number) => void): Promise<NormalizedSmilePhoto> {
+export async function normalizeSmilePhoto(file: Blob, onProgress?: (value: number) => void,
+  reflectHorizontally = false): Promise<NormalizedSmilePhoto> {
   if (file.size > 20 * 1024 * 1024) throw new SmilePreviewError('photo_too_large');
   if (file.type && !file.type.startsWith('image/')) throw new SmilePreviewError('unsupported_image');
   const url = URL.createObjectURL(file);
@@ -225,6 +226,8 @@ export async function normalizeSmilePhoto(file: File, onProgress?: (value: numbe
     if (!context) throw new SmilePreviewError('canvas_unavailable');
     context.fillStyle = '#ffffff';
     context.fillRect(0, 0, width, height);
+    // The decoder has already applied EXIF. Only reflect when the user asks.
+    if (reflectHorizontally) context.setTransform(-1, 0, 0, 1, width, 0);
     context.drawImage(image, 0, 0, width, height);
     onProgress?.(75);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));

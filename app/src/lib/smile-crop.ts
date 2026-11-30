@@ -43,7 +43,28 @@ async function png(image: HTMLCanvasElement, signal?: AbortSignal) {
   return blob;
 }
 
-async function rasterizeCrop(bitmap: ImageBitmap, geometry: SmileCropGeometry, signal?: AbortSignal): Promise<PreparedSmileCrop> {
+type CropImage = ImageBitmap | HTMLImageElement;
+
+async function decodeCropImage(blob: Blob): Promise<CropImage> {
+  if (typeof createImageBitmap === 'function') {
+    try { return await createImageBitmap(blob); } catch { /* try the WebView's image decoder */ }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new SmileCropError('crop_unavailable'));
+      image.src = url;
+    });
+  } finally { URL.revokeObjectURL(url); }
+}
+
+function releaseCropImage(image?: CropImage) {
+  if (image && 'close' in image) image.close();
+}
+
+async function rasterizeCrop(bitmap: CropImage, geometry: SmileCropGeometry, signal?: AbortSignal): Promise<PreparedSmileCrop> {
   const binary = smileCropMask(geometry), { width, height, region, offsetX, offsetY } = geometry;
   const crop = canvas(width, height); crop.context.fillStyle = '#000'; crop.context.fillRect(0, 0, width, height);
   crop.context.drawImage(bitmap, region.x, region.y, region.width, region.height, offsetX, offsetY, region.width, region.height);
@@ -62,26 +83,26 @@ async function rasterizeCrop(bitmap: ImageBitmap, geometry: SmileCropGeometry, s
 export async function prepareManualSmileCrop(photo: SmileCropPhoto, boundary: readonly SmileCropPoint[],
   signal?: AbortSignal): Promise<PreparedSmileCrop> {
   signal?.throwIfAborted();
-  let bitmap: ImageBitmap | undefined;
+  let bitmap: CropImage | undefined;
   try {
     const geometry = locateManualSmileCrop(photo.width, photo.height, boundary);
-    bitmap = await createImageBitmap(photo.blob); signal?.throwIfAborted();
+    bitmap = await decodeCropImage(photo.blob); signal?.throwIfAborted();
     if (bitmap.width !== photo.width || bitmap.height !== photo.height) throw new SmileCropError('crop_unavailable');
     return await rasterizeCrop(bitmap, geometry, signal);
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof SmileCropError) throw error;
     throw new SmileCropError('crop_unavailable');
-  } finally { bitmap?.close(); }
+  } finally { releaseCropImage(bitmap); }
 }
 
 /** Local face landmarks locate the mouth. No SAM, tooth numbering or external
  * analysis service is loaded. A failed detection never releases the original. */
 export async function prepareSmileCrop(photo: SmileCropPhoto, signal?: AbortSignal): Promise<PreparedSmileCrop> {
   signal?.throwIfAborted();
-  let bitmap: ImageBitmap | undefined;
+  let bitmap: CropImage | undefined;
   try {
-    bitmap = await createImageBitmap(photo.blob);
+    bitmap = await decodeCropImage(photo.blob);
     signal?.throwIfAborted();
     if (bitmap.width !== photo.width || bitmap.height !== photo.height) throw new SmileCropError('crop_unavailable');
     const scale = Math.min(1, 800 / Math.max(photo.width, photo.height));
@@ -96,18 +117,18 @@ export async function prepareSmileCrop(photo: SmileCropPhoto, signal?: AbortSign
     signal?.throwIfAborted();
     if (error instanceof SmileCropError) throw error;
     throw new SmileCropError('crop_unavailable');
-  } finally { bitmap?.close(); }
+  } finally { releaseCropImage(bitmap); }
 }
 
 /** Reconstruct the full result locally; the full original is never an upload. */
 export async function compositeSmileCrop(original: SmileCropPhoto, generated: Blob,
   prepared: SmileCropGeometry, signal?: AbortSignal): Promise<Blob> {
   signal?.throwIfAborted();
-  const bitmaps: ImageBitmap[] = [];
+  const bitmaps: CropImage[] = [];
   try {
-    const source = await createImageBitmap(original.blob); bitmaps.push(source);
+    const source = await decodeCropImage(original.blob); bitmaps.push(source);
     signal?.throwIfAborted();
-    const edited = await createImageBitmap(generated); bitmaps.push(edited);
+    const edited = await decodeCropImage(generated); bitmaps.push(edited);
     signal?.throwIfAborted();
     if (source.width !== original.width || source.height !== original.height ||
       source.width !== prepared.sourceWidth || source.height !== prepared.sourceHeight ||
@@ -125,5 +146,5 @@ export async function compositeSmileCrop(original: SmileCropPhoto, generated: Bl
     signal?.throwIfAborted();
     if (error instanceof SmileCropError) throw error;
     throw new SmileCropError('crop_unavailable');
-  } finally { for (const bitmap of bitmaps) bitmap.close(); }
+  } finally { bitmaps.forEach(releaseCropImage); }
 }
