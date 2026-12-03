@@ -59,6 +59,7 @@ async function loadManifest(paths: Paths, userId: number, jobId: string): Promis
       !Number.isFinite(manifest.createdAt) || !Number.isFinite(manifest.updatedAt) ||
       !Number.isFinite(manifest.consentAt) || manifest.consentAt <= 0 ||
       (manifest.startedAt !== undefined && !Number.isFinite(manifest.startedAt)) ||
+      (manifest.preserveMouthTones !== undefined && typeof manifest.preserveMouthTones !== 'boolean') ||
       (manifest.providerId !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(manifest.providerId)) ||
       (manifest.providerName !== undefined && !['polza','fal'].includes(manifest.providerName)) ||
       (manifest.providerModel !== undefined && (typeof manifest.providerModel!=='string' || manifest.providerModel.length>200))) throw new Error('manifest');
@@ -156,7 +157,7 @@ async function loadJobInputs(paths: Paths, manifest: SmileManifest, signal: Abor
 async function completeJob(paths: Paths, manifest: SmileManifest, generated: Uint8Array, signal: AbortSignal,
   loaded?: Awaited<ReturnType<typeof loadJobInputs>>) {
     const { inputs, key } = loaded ?? await loadJobInputs(paths, manifest, signal);
-    const result = await withSmileSignal(compositeSmile(inputs, generated), signal);
+    const result = await withSmileSignal(compositeSmile(inputs, generated, manifest.preserveMouthTones), signal);
     const encryptedResult = await encryptSmileBytes(result, key, manifest.jobId, 'result');
     signal.throwIfAborted();
     const current = await recover(paths, await loadManifest(paths, manifest.userId, manifest.jobId));
@@ -333,7 +334,8 @@ Deno.serve(async (req) => {
       upsert: false, contentType: 'application/json', cacheControl: '0',
     }));
     if (markerError) return await statusResponse(paths, await recover(paths, await loadManifest(paths, userId, manifest.jobId)));
-    const processing: SmileManifest = { ...current, status: 'processing', startedAt, updatedAt: startedAt };
+    const processing: SmileManifest = { ...current, status: 'processing', startedAt, updatedAt: startedAt,
+      preserveMouthTones: settings.shape === 'natural' && settings.zenithMode === 'preserve' };
     await saveManifest(paths, processing);
     runtime.waitUntil(runJob(paths, processing, settings));
     return privateJson({ jobId: manifest.jobId, status: 'processing' });
