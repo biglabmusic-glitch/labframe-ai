@@ -50,14 +50,20 @@ export function locateManualSmileCrop(width: number, height: number,
       Math.max(a.y, b.y) >= Math.min(c.y, d.y) && Math.max(c.y, d.y) >= Math.min(a.y, b.y) &&
       cross(a, b, c) * cross(a, b, d) <= 0 && cross(c, d, a) * cross(c, d, b) <= 0) throw new SmileCropError('crop_unavailable');
   }
-  // The editor uses a convex inner-lip contour. Crossed or folded handles must
-  // never silently create a different edit area from the one the user sees.
-  const turns = boundary.map((p, i) => cross(p, boundary[(i + 1) % boundary.length], boundary[(i + 2) % boundary.length]));
-  if (turns.some((n) => n < 0) && turns.some((n) => n > 0)) throw new SmileCropError('crop_unavailable');
   const b = bounds(boundary), mouthWidth = b.right - b.left, mouthHeight = b.bottom - b.top;
   if (mouthWidth < 64) throw new SmileCropError('mouth_too_small');
   if (mouthHeight < 5) throw new SmileCropError('mouth_closed');
-  if (mouthHeight > mouthWidth || turns.every((n) => n === 0)) throw new SmileCropError('crop_unavailable');
+  // The upper lip can dip over the incisors. Each arc may curve vertically,
+  // but doubling back horizontally would split the mouth in a vertical slice.
+  let horizontalTravel = 0, doubleArea = 0;
+  for (let i = 0; i < boundary.length; i++) {
+    const a = boundary[i], next = boundary[(i + 1) % boundary.length];
+    horizontalTravel += Math.abs(next.x - a.x);
+    doubleArea += a.x * next.y - next.x * a.y;
+  }
+  if (mouthHeight > mouthWidth || horizontalTravel > 2 * mouthWidth + 1e-6 || Math.abs(doubleArea) < 32) {
+    throw new SmileCropError('crop_unavailable');
+  }
   const x = Math.max(0, Math.floor(b.left - mouthWidth * 0.12));
   const y = Math.max(0, Math.floor(b.top - mouthWidth * 0.08));
   const right = Math.min(width, Math.ceil(b.right + mouthWidth * 0.12));

@@ -44,6 +44,20 @@ Deno.test('cropped-smile confirmation rejects crossed, folded, out-of-frame and 
   assertThrows(() => locateManualSmileCrop(600, 400, star), SmileCropError);
 });
 
+Deno.test('manual contour follows a dipping upper lip while each vertical slice stays connected', () => {
+  const points = [[326,302],[386,305],[480,313],[580,301],[651,297],[601,365],[481,390],[378,366]]
+    .map(([x, y]) => ({ x, y }));
+  for (const contour of [points, [...points].reverse()]) {
+    const g = locateManualSmileCrop(1000, 722, contour);
+    const mask = smileCropMask(g);
+    const at = (x: number, y: number) => mask[(y - g.region.y + g.offsetY) * g.width + x - g.region.x + g.offsetX];
+    assertEquals(at(480, 307), 0);   // upper lip dips below the corners
+    assertEquals(at(480, 318), 255); // exposed incisor below the lip
+  }
+  const folded = points.map((p, i) => i === 2 ? { x: 365, y: 319 } : p);
+  assertThrows(() => locateManualSmileCrop(1000, 722, folded), SmileCropError);
+});
+
 Deno.test('mouth crop excludes portrait eyes/nose and uses black padding for server mask limits', () => {
   const g = locateSmileCrop(1000, 1000, [face()]), mask = smileCropMask(g);
   assert(g.region.x > 300 && g.region.x + g.region.width < 700);
