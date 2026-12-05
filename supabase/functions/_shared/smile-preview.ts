@@ -48,7 +48,6 @@ export interface SmileManifest {
   providerId?: string;
   providerName?: 'polza'|'fal';
   providerModel?: string;
-  preserveMouthTones?: boolean;
   errorCode?: string;
 }
 
@@ -189,7 +188,7 @@ export function smilePaths(userId: number, jobId: unknown) {
 
 export function buildSmilePrompt(settings: SmileSettings, maskMode: 'reference' | 'native' = 'reference'): string {
   const shape = {
-    natural: 'Use the photographed tooth shapes as individual templates. Gently refine the most distracting uneven edge or contour and retain the differences in length, inclination and corner shape between neighbours. Keep the visible portion of each lower incisor and the original overlap of the two rows. Preserve the little dark spaces between biting edges. Let each crown inherit the source photograph’s softness, colour cast and grain. Match highlights to the size and direction of the existing light; preserve cervical warmth and the darker teeth toward the back. Avoid a straight white band, identical glossy surfaces or sharper detail than the surrounding lips.',
+    natural: 'AESTHETIC REDESIGN: create a visibly improved, harmonious natural smile, rather than simply whitening the existing irregular crowns. Harmonize visible crown widths, lengths, contours and apparent alignment; improve small visible gaps, uneven incisal edges and mild crowding within the existing mouth opening. Keep individually separated crowns, slightly dominant central incisors, narrower lateral incisors and believable canines. Preserve the dental midline, arch perspective and jaw relationship. Do not impose perfectly identical or oversized crowns. Do not claim to simulate orthodontics, treatment or hidden anatomy.',
     original: 'Retain the original individual crown shapes; improve only the requested shade and natural surface.',
     square: 'Use a natural square morphology: straighter lateral contours, more horizontal incisal edges, softly rounded corners. Central incisors slightly wider than lateral incisors, distinct but natural canines; lateral teeth follow the existing perspective.',
     triangular: 'Use a restrained natural triangular crown morphology, gently converging towards the cervical area, without changing tooth positions or the dental midline.',
@@ -207,7 +206,7 @@ export function buildSmilePrompt(settings: SmileSettings, maskMode: 'reference' 
         : 'FRONTAL REHABILITATION, BOTH ARCHES: change ONLY the visible incisors and canines in BOTH the UPPER and LOWER jaws, from canine to canine inclusive. ALL premolars and molars on BOTH sides of BOTH jaws must keep their original shade, shape, texture and positions. Identify the canine-to-premolar boundary from the anatomy; posterior teeth are protected.',
       'Do not force a fixed number of teeth to be visible. Never reveal teeth covered by a lip or cheek, widen the mouth, lift a lip or fabricate a wider smile. Preserve jaw position, bite, dental midline, depth and perspective.',
       settings.shape === 'natural'
-        ? 'Use a conservative cosmetic edit. Apparent crown alignment and small tooth-to-tooth gaps may improve slightly. Keep the original contact pattern, the amount of tooth showing and the shadows between the arches; jaw position, gingival attachment points and the existing mouth opening are fixed. Do not replace gum tissue with teeth or move a tooth through a lip.'
+        ? 'The permitted change is a cosmetic redesign of the already visible crowns. Apparent crown alignment and small tooth-to-tooth gaps may improve; jaw position, gingival attachment points and the existing mouth opening are fixed. Do not replace gum tissue with teeth or move a tooth through a lip.'
         : 'Preserve the existing tooth positions and occlusion; change only the requested crown morphology and shade.',
       `COMMON SHADE: ${settings.shade}. Use this as a visual shade reference under the ORIGINAL lighting, not as a flat RGB colour or exposure adjustment. Apply it only to the teeth permitted by the rehabilitation mode. Preserve a gentle warmer cervical-to-incisal gradient, enamel detail, shadows, individual crown boundaries and interproximal separations. No fused crowns, duplicated teeth, doubled incisal edges, extra cusps, repeated textures or halo outlines.`,
       shape,
@@ -379,7 +378,7 @@ function pngDataUrl(bytes: Uint8Array): string {
 }
 
 /** Копируем RGB модели строго внутрь hard mask; остальные RGBA исходника сохраняются побитно. */
-export async function compositeSmile(inputs: SmileInputs, generatedBytes: Uint8Array, preserveMouthTones = false): Promise<Uint8Array> {
+export async function compositeSmile(inputs: SmileInputs, generatedBytes: Uint8Array): Promise<Uint8Array> {
   const edited = await decodeGeneratedImage(generatedBytes);
   const { source, crop, frame } = inputs;
   if (Math.abs((edited.width / edited.height) / (frame.width / frame.height) - 1) > 0.02) {
@@ -394,18 +393,7 @@ export async function compositeSmile(inputs: SmileInputs, generatedBytes: Uint8A
   for (let pixel = 0; pixel < inputs.mask.length; pixel++) {
     if (!inputs.mask[pixel]) continue;
     // Feather inward only: no protected pixel is touched or added to the mask.
-    const t = distance[pixel] / (radius + 1);
-    let blend = t * t * (3 - 2 * t);
-    if (preserveMouthTones) {
-      // The inner-lip mask may contain pink soft tissue and deep gaps between teeth.
-      // Gradually retain these source colours if the generated teeth extend over them.
-      const i = pixel * 4, r = source.bitmap[i], g = source.bitmap[i + 1], b = source.bitmap[i + 2];
-      const pinkness = (r - Math.max(g, b) - Math.max(0, g - b)) / Math.max(r, 1);
-      const enamelWeight = Math.max(0, Math.min(1, (0.17 - pinkness) / 0.12));
-      const shadowWeight = Math.max(0, Math.min(1, (Math.max(r, g, b) - 35) / 55));
-      blend *= enamelWeight * shadowWeight;
-      if (!blend) continue;
-    }
+    const t = distance[pixel] / (radius + 1), blend = t * t * (3 - 2 * t);
     const x = Math.max(0, Math.min(edited.width - 1, ((pixel % source.width) - crop.x + frame.offsetX + 0.5) * edited.width / frame.width - 0.5 + alignment.x));
     const y = Math.max(0, Math.min(edited.height - 1, (Math.floor(pixel / source.width) - crop.y + frame.offsetY + 0.5) * edited.height / frame.height - 0.5 + alignment.y));
     const x0 = Math.floor(x), y0 = Math.floor(y);

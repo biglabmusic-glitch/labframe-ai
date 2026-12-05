@@ -123,10 +123,7 @@ Deno.test('smile crop: natural redesign permits visible crown alignment while or
     const natural = validateSmileSettings({ ...SETTINGS, rehabilitationMode, shade: 'A1', shape: 'natural', imageResolution: '2K' });
     assertEquals(natural.shape, 'natural');
     const prompt = buildSmilePrompt(natural);
-    assert(prompt.includes('photographed tooth shapes as individual templates'));
-    assert(prompt.includes('original overlap of the two rows'));
-    assert(prompt.includes('darker teeth toward the back'));
-    assert(prompt.includes('source photograph’s softness, colour cast and grain'));
+    assert(prompt.includes('AESTHETIC REDESIGN'));
     assert(prompt.includes('Apparent crown alignment and small tooth-to-tooth gaps may improve'));
     assert(prompt.includes('jaw position, gingival attachment points and the existing mouth opening are fixed'));
     assert(prompt.includes('GINGIVA LOCKED'));
@@ -206,21 +203,6 @@ Deno.test('smile: даже при изменении всего crop модел�
   }
   assertEquals(result.getPixelAt(51, 91), 0xc89664ff); // interior uses the generated pixels
   assertEquals(result.bitmap[(86 * source.width + 44) * 4], Math.round((44 + 200) / 2)); // only inward edge is softened
-});
-
-Deno.test('natural smile with locked gums retains pinks and deep shadows but edits warm enamel', async () => {
-  const { source, maskBytes } = await fixture();
-  const samples = [0xe38ca1ff, 0x18131bff, 0xdcb895ff];
-  for (const [i, rgba] of samples.entries()) source.setPixelAt(52 + i, 92, rgba);
-  const inputs = await decodeSmileInputs(await source.encode(), maskBytes);
-  const modelColour = 0xf0e8dfff;
-  const generated = await new Image(inputs.frame.width, inputs.frame.height).fill(modelColour).encode();
-  const natural = await Image.decode(await compositeSmile(inputs, generated, true));
-  const standard = await Image.decode(await compositeSmile(inputs, generated));
-  for (const [i, rgba] of samples.entries()) {
-    assertEquals(natural.getPixelAt(52 + i, 92), i < 2 ? rgba : modelColour);
-    assertEquals(standard.getPixelAt(52 + i, 92), modelColour);
-  }
 });
 
 Deno.test('smile: изменённые моделью пропорции не вклеиваются в зубы', async () => {
