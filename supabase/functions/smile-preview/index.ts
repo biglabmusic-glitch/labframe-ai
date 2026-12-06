@@ -5,6 +5,7 @@ import { db } from '../_shared/db.ts';
 import {createFalSmileTask,pollFalSmileTask,smileProviderConfig} from '../_shared/smile-fal.ts';
 import {boundedInt} from '../_shared/job-input.ts';
 import { deriveSmileKey, decryptSmileBytes, encryptSmileBytes, smileEncryption } from '../_shared/smile-crypto.ts';
+import { SMILE_GENERATION_COST, smilePublicReleaseEnabled } from '../_shared/smile-release.ts';
 import {
   compositeSmile, createSmileTask, decodeSmileInputs, pollSmileTask, readSmileBytes, recoverSmileManifest,
   safeSmileError, SmileError, smilePaths, smilePilotAllowed, smileProviderInputs,
@@ -16,6 +17,8 @@ const BUCKET = 'photos';
 const RESULT_TTL_SEC = 5 * 60;
 const IO_TIMEOUT_MS = 20_000;
 type Paths = ReturnType<typeof smilePaths>;
+type BillingState = 'reserved' | 'charged' | 'refunded';
+type ActiveSmile = SmileManifest & { billing?: BillingState };
 
 async function jobKey(userId: number, jobId: string): Promise<Uint8Array> {
   const secret = Deno.env.get('SMILE_ENCRYPTION_KEY');
@@ -61,12 +64,32 @@ async function loadManifest(paths: Paths, userId: number, jobId: string): Promis
       (manifest.startedAt !== undefined && !Number.isFinite(manifest.startedAt)) ||
       (manifest.providerId !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(manifest.providerId)) ||
       (manifest.providerName !== undefined && !['polza','fal'].includes(manifest.providerName)) ||
+      (manifest.generationCost !== undefined && manifest.generationCost !== SMILE_GENERATION_COST) ||
       (manifest.providerModel !== undefined && (typeof manifest.providerModel!=='string' || manifest.providerModel.length>200))) throw new Error('manifest');
     return manifest;
   } catch { throw new SmileError('job_not_found', 404); }
 }
 
-async function recover(paths: Paths, manifest: SmileManifest): Promise<SmileManifest> {
+async function settleBilling(manifest: SmileManifest, failed = false): Promise<BillingState | 'none'> {
+  if (manifest.generationCost === undefined) return 'none';
+  const { data, error } = await io(db.rpc('settle_smile_generations', {
+    p_user_id: manifest.userId, p_job_id: manifest.jobId, p_failed: failed,
+  }));
+  if (error || !['reserved', 'charged', 'refunded', 'none'].includes(data)) throw new SmileError('storage_error', 503);
+  return data;
+}
+
+async function reserveBilling(manifest: SmileManifest) {
+  const { data, error } = await io(db.rpc('reserve_smile_generations', {
+    p_user_id: manifest.userId, p_job_id: manifest.jobId,
+  }));
+  if (error || !data || !['started', 'reserved', 'charged', 'refunded', 'insufficient_generations'].includes(data.state)) {
+    throw new SmileError('storage_error', 503);
+  }
+  return { state: data.state, balance: Number.isInteger(data.balance) ? data.balance as number : undefined };
+}
+
+async function recover(paths: Paths, manifest: SmileManifest): Promise<ActiveSmile> {
   const { data: files, error } = await io(db.storage.from(BUCKET).list(paths.base, { limit: 10 }));
   if (error || !files) throw new SmileError('storage_error', 503);
   const resultExists = files.some((file) => file.name === 'result.enc');
@@ -85,21 +108,33 @@ async function recover(paths: Paths, manifest: SmileManifest): Promise<SmileMani
   // Recovery is a read-only projection: marker/result are already durable. A
   // Storage upsert has no compare-and-swap; persisting this potentially stale
   // snapshot could erase a newer provider acknowledgement or terminal status.
-  return recoverSmileManifest(manifest, markerStartedAt, resultExists);
+  const recovered = recoverSmileManifest(manifest, markerStartedAt, resultExists);
+  if (manifest.generationCost === undefined) return recovered;
+
+  const billing = await settleBilling(manifest, recovered.status === 'failed');
+  if (billing === 'refunded') return { ...recovered, billing, status: 'failed',
+    errorCode: recovered.errorCode ?? 'processing_failed' };
+  if (billing === 'charged') return { ...recovered, billing, status: 'done', errorCode: undefined };
+  if (billing === 'reserved') return { ...recovered, billing, status: 'processing' };
+  if (recovered.status !== 'prepared') throw new SmileError('storage_error', 503);
+  return recovered;
 }
 
-async function statusResponse(paths: Paths, manifest: SmileManifest): Promise<Response> {
+async function statusResponse(paths: Paths, manifest: ActiveSmile): Promise<Response> {
+  const billing = manifest.billing ? { billing: manifest.billing } : {};
   if (manifest.status === 'done') {
     const { data, error } = await io(db.storage.from(BUCKET).createSignedUrl(paths.result, RESULT_TTL_SEC));
     if (error || !data) throw new SmileError('storage_error', 503);
     return privateJson({
       jobId: manifest.jobId, status: 'done', resultUrl: data.signedUrl,
       encryption: smileEncryption(await jobKey(manifest.userId, manifest.jobId)),
+      ...billing,
     });
   }
   return privateJson({
     jobId: manifest.jobId,
     status: manifest.status,
+    ...billing,
     ...(manifest.status === 'processing' ? { stage: manifest.providerId ? 'processing' :
       Date.now() - (manifest.startedAt ?? manifest.createdAt) > SMILE_TIMEOUT_MS ? 'confirmation_pending' : 'submitting' } : {}),
     ...(manifest.status === 'failed' ? {
@@ -160,7 +195,7 @@ async function completeJob(paths: Paths, manifest: SmileManifest, generated: Uin
     const encryptedResult = await encryptSmileBytes(result, key, manifest.jobId, 'result');
     signal.throwIfAborted();
     const current = await recover(paths, await loadManifest(paths, manifest.userId, manifest.jobId));
-    if (current.status === 'done') return;
+    if (current.status === 'done' || current.status === 'failed') return;
     const { error } = await io(db.storage.from(BUCKET).upload(paths.result, encryptedResult, {
       upsert: false, contentType: 'application/octet-stream', cacheControl: '0',
     }), signal);
@@ -170,6 +205,7 @@ async function completeJob(paths: Paths, manifest: SmileManifest, generated: Uin
       if (existing.status === 'done') return;
       throw new SmileError('storage_error', 503);
     }
+    await settleBilling(manifest);
     await saveManifest(paths, { ...manifest, status: 'done', updatedAt: Date.now() });
     // Deletion may win after the preflight but before our writes finish.
     // The persistent tombstone keeps late bytes inaccessible; remove them as well.
@@ -183,6 +219,10 @@ async function completeJob(paths: Paths, manifest: SmileManifest, generated: Uin
 async function failJob(paths: Paths, manifest: SmileManifest, error: unknown) {
     const safe = safeSmileError(error);
     console.error('smile-preview failed:', safe.code);
+  // A visible failure is reconciled on the next status request or cleanup if
+  // the ledger is briefly unreachable. Settlement itself is idempotent.
+  const billing = await settleBilling(manifest, true).catch(() => null);
+  if (billing === 'charged') return;
     await loadManifest(paths, manifest.userId, manifest.jobId)
       .then(async (latest) => {
         const active = await recover(paths, latest);
@@ -228,7 +268,7 @@ async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSett
   }
 }
 
-async function resumeJob(paths: Paths, manifest: SmileManifest): Promise<SmileManifest> {
+async function resumeJob(paths: Paths, manifest: ActiveSmile): Promise<ActiveSmile> {
   if (manifest.status !== 'processing' || !manifest.providerId) return manifest;
   try {
     const signal = AbortSignal.timeout(20_000);
@@ -255,14 +295,18 @@ Deno.serve(async (req) => {
     const { data: row, error: permissionError } = await io(db.from('users').select('is_admin, banned, smile_tester, consent_at, consent_version').eq('id', userId).maybeSingle());
     if (permissionError) throw new SmileError('auth_unavailable', 503);
     if (row?.banned) throw new SmileError('banned', 403);
-    if (!smilePilotAllowed(userId, envAdminIds(), row)) throw new SmileError('not_admin', 403);
+    const paidRelease = smilePublicReleaseEnabled();
+    const pilotAllowed = smilePilotAllowed(userId, envAdminIds(), row);
+    const body = await readBody(req);
+    const existingJobAction = body.action === 'status' || body.action === 'delete';
+    if (!paidRelease && !pilotAllowed && !existingJobAction) throw new SmileError('not_admin', 403);
     const { data: bucket, error: bucketError } = await io(db.storage.getBucket(BUCKET));
     if (bucketError || !bucket || bucket.public !== false) throw new SmileError('private_storage_required', 503);
 
-    const body = await readBody(req);
     if(['prepare','generate'].includes(String(body.action)) && (!row?.consent_at || row.consent_version!==2))throw new SmileError('permission_required',403);
     if (body.action === 'prepare') {
       if (body.consent !== true) throw new SmileError('permission_required');
+      if (paidRelease && body.confirmedCost !== SMILE_GENERATION_COST) throw new SmileError('smile_price_changed', 409);
       const provider=smileProviderConfig();
       if((body.expectedProvider??'polza')!==provider.providerName)throw new SmileError('processor_changed',409);
       await requireRate(userId, 'smile-prepare', 60);
@@ -272,26 +316,33 @@ Deno.serve(async (req) => {
       const now = Date.now();
       await saveManifest(paths, {
         version: 2, jobId, userId, status: 'prepared', createdAt: now, updatedAt: now, consentAt: now,...provider,
+        ...(paidRelease ? { generationCost: SMILE_GENERATION_COST } : {}),
       }, false);
       const [photo, mask] = await Promise.all([
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.photo, { upsert: false })),
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.mask, { upsert: false })),
       ]);
       if (photo.error || mask.error || !photo.data || !mask.data) throw new SmileError('storage_error', 503);
-      return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'], photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
+      return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
+        ...(paidRelease ? { generationCost: SMILE_GENERATION_COST } : {}),
+        photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
     }
 
     const paths = smilePaths(userId, body.jobId);
     let manifest: SmileManifest;
     try { manifest = await loadManifest(paths, userId, body.jobId as string); }
     catch (error) {
+      if (!paidRelease && !pilotAllowed) throw new SmileError('not_admin', 403);
       if (body.action === 'delete' && error instanceof SmileError && error.code === 'job_not_found') {
         await removeJob(paths);
         return privateJson({ deleted: true });
       }
       throw error;
     }
+    // A rollout pause closes new public jobs. Owners can still recover prior paid results.
+    if (!paidRelease && !pilotAllowed && manifest.generationCost === undefined) throw new SmileError('not_admin', 403);
     if (Date.now() - manifest.createdAt > SMILE_PREPARED_TTL_MS) {
+      await settleBilling(manifest, true);
       await removeJob(paths);
       if (body.action === 'delete') return privateJson({ deleted: true });
       throw new SmileError('expired', 410);
@@ -321,22 +372,41 @@ Deno.serve(async (req) => {
     if (body.action !== 'generate') return privateJson({ error: 'unknown_action' }, 400);
     // Повторный generate только возвращает состояние, даже если body.settings уже другие.
     if (current.status !== 'prepared') return await statusResponse(paths, current);
+    if (paidRelease !== (manifest.generationCost !== undefined) ||
+      (paidRelease && body.confirmedCost !== manifest.generationCost)) throw new SmileError('smile_price_changed', 409);
     const settings = validateSmileSettings(body.settings);
     if (!Deno.env.get('POLZA_API_KEY')) throw new SmileError('not_configured', 503);
     const runtime = (globalThis as unknown as { EdgeRuntime?: { waitUntil: (work: Promise<unknown>) => void } }).EdgeRuntime;
     if (!runtime?.waitUntil) throw new SmileError('runtime_unavailable', 503);
     await requireRate(userId, 'smile-generate', 20);
     await requireRate(0,'smile-daily-budget',boundedInt(Deno.env.get('SMILE_GENERATIONS_PER_DAY'),100,10000),86400);
+    const reservation = paidRelease ? await reserveBilling(manifest) : null;
+    if (reservation?.state === 'insufficient_generations') {
+      return privateJson({ error: 'insufficient_generations', balance: reservation.balance }, 402);
+    }
+    if (reservation && reservation.state !== 'started') {
+      return await statusResponse(paths, await recover(paths, await loadManifest(paths, userId, manifest.jobId)));
+    }
     const startedAt = Date.now();
     // Уникальная вставка в Storage — атомарный замок, общий для всех Edge isolates.
-    const { error: markerError } = await io(db.storage.from(BUCKET).upload(paths.running, JSON.stringify({ startedAt }), {
-      upsert: false, contentType: 'application/json', cacheControl: '0',
-    }));
-    if (markerError) return await statusResponse(paths, await recover(paths, await loadManifest(paths, userId, manifest.jobId)));
-    const processing: SmileManifest = { ...current, status: 'processing', startedAt, updatedAt: startedAt };
-    await saveManifest(paths, processing);
+    const processing: SmileManifest = { ...manifest, status: 'processing', startedAt, updatedAt: startedAt };
+    try {
+      const { error: markerError } = await io(db.storage.from(BUCKET).upload(paths.running, JSON.stringify({ startedAt }), {
+        upsert: false, contentType: 'application/json', cacheControl: '0',
+      }));
+      if (markerError) {
+        if (reservation) throw new SmileError('storage_error', 503);
+        return await statusResponse(paths, await recover(paths, await loadManifest(paths, userId, manifest.jobId)));
+      }
+      await saveManifest(paths, processing);
+    } catch (error) {
+      // The request that claimed this job has not contacted the provider yet.
+      if (reservation) await failJob(paths, processing, error);
+      throw error;
+    }
     runtime.waitUntil(runJob(paths, processing, settings));
-    return privateJson({ jobId: manifest.jobId, status: 'processing' });
+    return privateJson({ jobId: manifest.jobId, status: 'processing',
+      ...(reservation ? { billing: 'reserved', balance: reservation.balance } : {}) });
   } catch (error) {
     const safe = safeSmileError(error);
     return privateJson({ error: safe.code, message: safe.message }, error instanceof SmileError ? error.status : 503);

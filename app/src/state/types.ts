@@ -21,8 +21,9 @@ export interface User {
   /** Остаток генераций. Не сгорает, пополняется покупкой пакета. */
   credits: number;
   isAdmin?: boolean;
-  /** Закрытый пилот: отдельное серверное разрешение для приглашённых тестеров. */
+  /** Серверное разрешение на примерку. Цена приходит только после публичного запуска. */
   canSmilePreview?: boolean;
+  smileGenerationCost?: number;
   smileProvider?: 'polza'|'fal';
   smileInviteStatus?: SmileInviteStatus;
   refCode?: string;

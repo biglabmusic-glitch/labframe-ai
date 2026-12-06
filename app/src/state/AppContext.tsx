@@ -258,6 +258,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               credits:    me.user!.credits ?? 0,
               isAdmin:    me.user!.isAdmin ?? false,
               canSmilePreview: me.user!.canSmilePreview ?? false,
+              smileGenerationCost: me.user!.smileGenerationCost,
               smileProvider: me.user!.smileProvider ?? 'polza',
               smileInviteStatus: me.user!.smileInviteStatus,
               refCode:        me.user!.refCode ?? p.refCode,

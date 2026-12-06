@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Screen } from '../components/Screen';
 import { ScreenIntro } from '../components/ScreenIntro';
 import { IconCheck } from '../components/primitives/icons';
@@ -7,9 +7,10 @@ import { useBackButton } from '../telegram/useBackButton';
 import { useRouter } from '../router/Router';
 import { WebApp } from '../telegram/webapp';
 import { BOT_TG, PACKAGES, buyLink, giftLink, pluralGenerations } from '../lib/plans';
-import { createPaymentLink } from '../api/client';
+import { api, createPaymentLink } from '../api/client';
 import { PromoCodeField } from '../components/PromoCodeField';
 import { useApp } from '../state/AppContext';
+import '../styles/smile-release.css';
 
 /**
  * Покупка пакета генераций. Кнопка запрашивает у бэкенда ссылку Продамуса и
@@ -24,14 +25,39 @@ import { useApp } from '../state/AppContext';
 export function ScreenPricing() {
   const [selected, setSelected] = useState<string>('p50');
   const { back } = useRouter();
-  const { user } = useApp();
+  const { user, setUser } = useApp();
+  const smileCost = user.smileGenerationCost;
   const sel = PACKAGES.find((p) => p.id === selected)!;
   const canBuy = BOT_TG !== '';
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [paymentOpened, setPaymentOpened] = useState(false);
   // Подарок — тот же пакет и та же оплата, разница только в том, кому достанутся
   // генерации: себе на баланс или в код, который человек перешлёт другому.
   const [gift, setGift] = useState(false);
+
+  useEffect(() => { window.scrollTo({ top: 0, behavior: 'auto' }); }, []);
+
+  useEffect(() => {
+    if (!smileCost || !paymentOpened) return;
+    let active = true;
+    let latest = 0;
+    const refresh = async () => {
+      if (document.hidden) return;
+      const request = ++latest;
+      const profile = await api.me().catch(() => null);
+      if (active && request === latest && profile?.user?.telegramId === user.telegramId && profile?.user) {
+        setUser({ credits: profile.user.credits });
+      }
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [paymentOpened, setUser, smileCost, user.telegramId]);
 
   useBackButton(back);
   useMainButton({
@@ -41,13 +67,16 @@ export function ScreenPricing() {
         ? 'Скоро'
         : gift
           ? `Подарить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`
-          : `Купить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`,
+          : smileCost
+            ? `Купить ${sel.count} ${pluralGenerations(sel.count)} · ${sel.price.toLocaleString('ru-RU')} ₽`
+            : `Купить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`,
     progress: busy,
     enabled: canBuy && !busy,
     onClick: () => {
       if (!canBuy || busy) return;
       setBusy(true);
       setFailed(false);
+      setPaymentOpened(true);
       createPaymentLink(sel.id, gift)
         .then(({ url }) => WebApp?.openLink?.(url))
         .catch(() => {
@@ -64,8 +93,19 @@ export function ScreenPricing() {
     <Screen>
       <ScreenIntro
         title="Пакеты генераций"
-        sub="Платите только за обработки. Пакет не сгорает — тратьте когда удобно."
+        sub={smileCost ? 'Один баланс для фото работ и примерки улыбки. Генерации не сгорают.'
+          : 'Платите только за обработки. Пакет не сгорает — тратьте когда удобно.'}
       />
+
+      {smileCost && <section className="smile-package-usage" aria-labelledby="package-usage-heading">
+        <h2 id="package-usage-heading">На что хватит генераций</h2>
+        <dl>
+          <div><dt>Фото работы</dt><dd>1 генерация</dd></div>
+          <div><dt>Фото с декором</dt><dd>3 генерации</dd></div>
+          <div><dt>Примерка улыбки</dt><dd>{smileCost} {pluralGenerations(smileCost)}</dd></div>
+        </dl>
+        <p>Можно сочетать фото работ и примерки в одном пакете.</p>
+      </section>}
 
       <div style={{ padding: '0 16px 14px' }}>
         <div
@@ -129,7 +169,11 @@ export function ScreenPricing() {
               key={p.id}
               role="button"
               tabIndex={0}
+              aria-pressed={isSelected}
               onClick={() => setSelected(p.id)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelected(p.id); }
+              }}
               style={{
                 padding: 18,
                 borderRadius: 22,
@@ -162,7 +206,7 @@ export function ScreenPricing() {
                 <div style={{ fontSize: 17, fontWeight: 600, letterSpacing: -0.3 }}>
                   {p.count} {pluralGenerations(p.count)}
                 </div>
-                <div style={{ fontSize: 11, opacity: 0.55 }}>· {p.perUnit} ₽ за штуку</div>
+                <div style={{ fontSize: 11, opacity: 0.65 }}>· {p.perUnit} ₽ за генерацию</div>
               </div>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 4, marginBottom: 12 }}>
                 <span style={{ fontSize: 32, fontWeight: 600, letterSpacing: -1.2 }}>
@@ -183,6 +227,9 @@ export function ScreenPricing() {
                   </div>
                 ))}
               </div>
+              {smileCost && isSelected && <p className="smile-package-rate">
+                <strong>До {Math.floor(p.count / smileCost)} примерок</strong> из этого пакета, если тратить его только на улыбки.
+              </p>}
             </div>
           );
         })}

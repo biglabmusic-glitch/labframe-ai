@@ -9,6 +9,7 @@
 // строке до оплаты. Это НЕ дыра: payment-webhook сверяет пришедшую сумму с
 // PACKAGES и при расхождении не начисляет. Здесь просто подставляем прайс.
 import { PACKAGES, buildOrderId, packageById } from './packages.ts';
+import { smilePublicReleaseEnabled } from './smile-release.ts';
 
 export interface PaymentLink {
   url: string;
@@ -60,9 +61,8 @@ export function buildPaymentLink(
       : `Пакет ${pkg.credits} генераций для ${customerLabel}`,
     do: 'pay',
   });
-  q.set('products[0][name]', gift
-    ? `${pkg.credits} генераций LabFrame AI в подарок`
-    : `${pkg.credits} генераций LabFrame AI`);
+  const product = gift ? `${pkg.credits} генераций LabFrame AI в подарок` : `${pkg.credits} генераций LabFrame AI`;
+  q.set('products[0][name]', smilePublicReleaseEnabled() ? `${product} — фото работ и примерка улыбки` : product);
   q.set('products[0][price]', String(pkg.priceRub));
   q.set('products[0][quantity]', '1');
 

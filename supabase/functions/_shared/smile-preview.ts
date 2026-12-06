@@ -48,10 +48,13 @@ export interface SmileManifest {
   providerId?: string;
   providerName?: 'polza'|'fal';
   providerModel?: string;
+  generationCost?: number;
   errorCode?: string;
 }
 
 const MESSAGES: Record<string, string> = {
+  smile_price_changed: 'Обновите мини-приложение, чтобы увидеть и подтвердить цену примерки.',
+  insufficient_generations: 'Для примерки нужно 3 генерации. Пополните баланс.',
   bad_settings: 'Проверьте выбранные зубы, оттенки и параметры примерки.',
   bad_job: 'Некорректный номер примерки.',
   bad_json: 'Не удалось прочитать параметры запроса.',

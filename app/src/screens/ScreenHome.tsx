@@ -14,6 +14,8 @@ import { useMainButton } from '../telegram/useMainButton';
 import { useRouter, type RouteId } from '../router/Router';
 import { WebApp } from '../telegram/webapp';
 import { SUPPORT_URL } from '../constants';
+import { readSmileJobId } from '../lib/smile-job-id';
+import { pluralGenerations } from '../lib/plans';
 
 const STYLE_LABELS: Record<string, string> = {
   dark: 'Premium Dark',
@@ -34,6 +36,8 @@ export function ScreenHome() {
   useMainButton(null);
 
   const go = (r: RouteId) => () => push(r);
+  const canOpenSmile = user.canSmilePreview || Boolean(readSmileJobId());
+  const smileCost = user.smileGenerationCost;
 
   // Тап по работе в ленте → открыть её результат.
   // ScreenResult тянет картинку/подпись по lastJobId из sessionStorage,
@@ -359,9 +363,9 @@ export function ScreenHome() {
         )}
       </div>
 
-      {(user.canSmilePreview || admin) && (
+      {(canOpenSmile || admin) && (
         <div style={{ padding: '0 16px 12px' }}>
-          {user.canSmilePreview && <Card
+          {canOpenSmile && <Card
             kind="dark"
             pad={16}
             radius={18}
@@ -374,9 +378,9 @@ export function ScreenHome() {
           >
             <IconTooth size={26} color="var(--c-accent)" />
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 14, fontWeight: 600 }}>Примерить улыбку</div>
+              <div style={{ fontSize: 14, fontWeight: 600 }}>{user.canSmilePreview ? 'Примерить улыбку' : 'Открыть примерку'}</div>
               <div style={{ fontSize: 11, color: 'var(--c-on-dark-2)', marginTop: 3 }}>
-                Закрытый тест · фото под защитой
+                {smileCost ? smileCost + ' ' + pluralGenerations(smileCost) + ' · сравнение до и после' : 'Закрытый тест · фото под защитой'}
               </div>
             </div>
             <Tag kind="dark" style={{ fontSize: 9 }}>ТЕСТ</Tag>

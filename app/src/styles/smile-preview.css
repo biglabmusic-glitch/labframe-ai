@@ -135,6 +135,14 @@
 .smile-privacy strong { color: var(--c-accent); font-size: 12px; font-weight: 600; }
 .smile-privacy p { margin: 7px 0 0; }
 .smile-cost-note { margin: 16px 0; color: var(--c-on-dark-3); font-size: 11px; line-height: 1.55; }
+.smile-checkout, .smile-balance-warning {
+  margin: 16px 0; padding: 14px; border: 1px solid #3a4960; border-radius: 14px; background: #171d30;
+}
+.smile-checkout > div { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 8px; font-size: 13px; }
+.smile-checkout > div strong { color: var(--c-accent); white-space: nowrap; }
+.smile-checkout p, .smile-balance-warning p { margin: 0; font-size: 12px; line-height: 1.45; color: #c4ccdc; }
+.smile-balance-warning button { margin-top: 10px; }
+.smile-billing-receipt { color: var(--c-accent); font-size: 12px; }
 .smile-primary, .smile-secondary { width: 100%; min-height: 54px; padding: 14px 18px; border: 1px solid transparent; border-radius: var(--r-pill); font-size: 14px; font-weight: 600; line-height: 1.45; }
 .smile-primary { background: var(--c-accent); color: var(--c-ink); }
 .smile-secondary { border-color: var(--smile-border); background: var(--c-bg-2); color: var(--c-accent); }

@@ -115,6 +115,7 @@ export interface MeResponse {
     credits: number;
     isAdmin?: boolean;
     canSmilePreview?: boolean;
+    smileGenerationCost?: number;
     smileProvider?: 'polza'|'fal';
     smileInviteStatus?: import('../state/types').SmileInviteStatus;
     refCode?: string | null;

@@ -62,3 +62,8 @@ jobs:
           psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f tests/fixtures/jobs-schema.sql
           psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f "$(find supabase/migrations -name '*_job_resilience.sql')"
           psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f tests/job-resilience.sql
+      - name: Smile generation billing
+        run: |
+          psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f tests/fixtures/smile-billing-schema.sql
+          psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f supabase/migrations/20261205203111_smile_generation_billing.sql
+          psql -h localhost -U postgres -d labframe_test -v ON_ERROR_STOP=1 -f tests/smile-generation-billing.sql

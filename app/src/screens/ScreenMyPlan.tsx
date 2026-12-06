@@ -64,6 +64,7 @@ export function ScreenMyPlan() {
           >
             <div>Обычная генерация — 1 с баланса</div>
             <div>Генерация с реквизитами — 3 с баланса</div>
+            {user.smileGenerationCost && <div>Примерка улыбки — {user.smileGenerationCost} {pluralGenerations(user.smileGenerationCost)}</div>}
             <div>За неудачную обработку ничего не списывается</div>
           </div>
         </Card>

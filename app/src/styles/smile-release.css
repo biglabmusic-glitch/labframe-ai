@@ -1,0 +1,49 @@
+.smile-release-dialog {
+  position: fixed;
+  inset: auto 0 0;
+  width: min(calc(100% - 20px), 430px);
+  max-width: none;
+  max-height: calc(100% - 32px);
+  margin: auto auto max(10px, env(safe-area-inset-bottom));
+  padding: 24px;
+  border: 1px solid #38445a;
+  border-radius: 28px;
+  background: radial-gradient(ellipse at 90% 0%, #24394b, transparent 56%), var(--c-card-d);
+  color: var(--c-on-dark);
+  box-shadow: var(--sh-pop);
+  z-index: 1100;
+}
+.smile-release-dialog::backdrop { background: rgba(9, 12, 23, .78); }
+.smile-release-mark {
+  display: grid; place-items: center; width: 58px; height: 58px; margin-bottom: 20px;
+  color: var(--c-accent); background: #293d50; border: 1px solid #486477; border-radius: 18px;
+}
+.smile-release-kicker { margin: 0 0 8px; font-size: 11px; font-weight: 700; color: var(--c-accent); }
+.smile-release-dialog h2 { margin: 0; font-size: clamp(28px, 8vw, 36px); line-height: 1.08; letter-spacing: -.035em; }
+#smile-release-description { margin: 12px 0 22px; font-size: 14px; line-height: 1.55; color: #c4ccdc; }
+.smile-release-price {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-bottom: 16px; padding: 12px 14px; border: 1px solid #3a4960; border-radius: 14px;
+  background: var(--c-bg-2); font-size: 13px;
+}
+.smile-release-price strong { color: var(--c-accent); white-space: nowrap; }
+.smile-release-action, .smile-release-dismiss {
+  width: 100%; min-height: 46px; border-radius: 14px; font: inherit; font-size: 14px; font-weight: 650;
+}
+.smile-release-action { background: var(--c-accent); color: var(--c-ink); border: 0; }
+.smile-release-dismiss { margin-top: 4px; border: 0; color: #c4ccdc; background: transparent; }
+.smile-release-action:focus-visible, .smile-release-dismiss:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+.smile-package-usage {
+  margin: 0 16px 16px; padding: 14px; border: 1px solid var(--c-line);
+  border-radius: 18px; background: var(--c-card-d); color: var(--c-on-dark);
+}
+.smile-package-usage h2 { margin: 0; font-size: 14px; }
+.smile-package-usage dl { display: grid; gap: 9px; margin: 12px 0 9px; }
+.smile-package-usage dl > div { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.smile-package-usage dd { margin: 0; color: var(--c-accent); font-weight: 650; white-space: nowrap; }
+.smile-package-usage p { margin: 0; color: #c4ccdc; font-size: 12px; line-height: 1.45; }
+.smile-package-rate {
+  margin: 10px 0 0; padding-top: 10px; border-top: 1px solid currentColor;
+  font-size: 12px; line-height: 1.35; opacity: .87;
+}
+@media (min-width: 550px) { .smile-release-dialog { inset: 0; margin: auto; } }

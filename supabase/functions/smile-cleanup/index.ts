@@ -11,6 +11,9 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return reply({ error: 'method' }, 405);
   const expected = Deno.env.get('INTERNAL_SECRET');
   if (!expected || req.headers.get('x-internal-secret') !== expected) return reply({ error: 'forbidden' }, 403);
+  // Settle the ledger before removing expired media, even if the release is paused.
+  const settled = await db.rpc('settle_expired_smile_generations');
+  if (settled.error || typeof settled.data !== 'number') return reply({ error: 'billing_unavailable' }, 503);
   let deleted = 0;
   for (let page = 0; page < 4; page++) {
     const { data, error } = await db.rpc('smile_expired_objects', { p_limit: 500 });

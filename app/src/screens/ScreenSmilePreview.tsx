@@ -4,6 +4,8 @@ import { SmileCropBoundary } from '../components/SmileCropBoundary';
 import { SmileSelfieCamera } from '../components/SmileSelfieCamera';
 import { SmileProgress } from '../components/SmileProgress';
 import { StepBadge } from '../components/StepBadge';
+import { api } from '../api/client';
+import { pluralGenerations } from '../lib/plans';
 import type { PreparedSmileCrop } from '../lib/smile-crop';
 import { locateManualSmileCrop, type SmileCropPoint } from '../lib/smile-crop-geometry';
 import {
@@ -18,7 +20,7 @@ import {
   UPPER_TEETH, SMILE_SHADES, deleteSmileJob, downloadSmilePng, generateSmilePreview, getSmileJobStatus, loadSmileResultBlob,
   isSmilePreviewReady, normalizeSmilePhoto, prepareSmileJob, readSmileJobId,
   rememberSmileJobId, smileErrorMessage, SmilePreviewError, uploadSmilePng,
-  type NormalizedSmilePhoto, type SmileSettings, type SmileShade, type SmileShape, type SmileRehabilitationMode,
+  type NormalizedSmilePhoto, type SmileJobStatus, type SmileSettings, type SmileShade, type SmileShape, type SmileRehabilitationMode,
 } from '../lib/smile-preview';
 import '../styles/smile-preview.css';
 
@@ -92,9 +94,9 @@ function cropErrorMessage(error: unknown): string {
   return 'Не удалось подготовить фрагмент улыбки на этом устройстве. Повторите определение области или выберите другое фото.';
 }
 
-export function ScreenSmilePreview() {
-  const { user, balanceLoaded } = useApp();
-  const { history, back, reset } = useRouter();
+export function ScreenSmilePreview({ active = true }: { active?: boolean } = {}) {
+  const { user, balanceLoaded, setUser } = useApp();
+  const { history, back, reset, push } = useRouter();
   const leaveStudio = useCallback(() => history.length > 1 ? back() : reset('home'), [history.length, back, reset]);
 
   const [photo, setPhoto] = useState<Photo | null>(null);
@@ -124,6 +126,7 @@ export function ScreenSmilePreview() {
   const [cropAttempt, setCropAttempt] = useState(0);
   const [consent, setConsent] = useState(false);
   const [jobId, setJobId] = useState<string | null>(readSmileJobId);
+  const [billing, setBilling] = useState<SmileJobStatus['billing']>();
   const [phase, setPhase] = useState<Phase>(() => readSmileJobId() ? 'processing' : 'editing');
   const [resultUrl, setResultUrl] = useState('');
   const [cropOnlyResult, setCropOnlyResult] = useState(false);
@@ -139,10 +142,13 @@ export function ScreenSmilePreview() {
   const advanceAfterCrop = useRef(false);
   const activeSource = useRef<LocalSource | null>(null);
   const submitting = useRef(false);
-  const allowed = Boolean(user.canSmilePreview) && isSmilePreviewReady();
+  const allowed = Boolean(user.canSmilePreview || jobId) && isSmilePreviewReady();
+  const smileCost = user.smileGenerationCost;
+  const priceLabel = smileCost ? `${smileCost} ${pluralGenerations(smileCost)}` : '';
+  const needsBalance = smileCost !== undefined && user.credits < smileCost;
   const busy = phase === 'uploading' || phase === 'processing';
   const editing = phase === 'editing';
-  const canGenerate = allowed && editing && !normalizing && !deleting && cropState === 'ready' &&
+  const canGenerate = allowed && Boolean(user.canSmilePreview) && !needsBalance && editing && !normalizing && !deleting && cropState === 'ready' &&
     Boolean(photo && crop && consent) && (zenithMode === 'preserve' || Boolean(zenithInstruction.trim()));
   let validDraft = false;
   if (photo && boundaryDraft && photoKind === 'cropped') {
@@ -155,14 +161,20 @@ export function ScreenSmilePreview() {
     else if (editing && formStep > 0) setFormStep((step) => step - 1);
     else leaveStudio();
   }, [cameraOpen, editing, formStep, leaveStudio]);
-  useBackButton(goBack);
-  useMainButton(balanceLoaded && allowed && editing && !cameraOpen ? {
-    text: formStep === FORM_STEPS.length - 1 ? 'Создать примерку' : normalizing ? 'Подготавливаем фото…' :
+  useBackButton(active ? goBack : null);
+  useMainButton(active && balanceLoaded && allowed && editing && !cameraOpen ? {
+    text: formStep === FORM_STEPS.length - 1
+      ? (needsBalance ? 'Пополнить баланс' : priceLabel ? `Создать примерку · ${priceLabel}` : 'Создать примерку')
+      : normalizing ? 'Подготавливаем фото…' :
       formStep === 0 && cropState === 'loading' ? 'Подготавливаем область…' : 'Далее',
-    enabled: formStep === FORM_STEPS.length - 1 ? canGenerate : canContinue,
+    enabled: formStep === FORM_STEPS.length - 1 ? canGenerate || needsBalance : canContinue,
     progress: normalizing || (formStep === 0 && cropState === 'loading'),
     onClick: () => {
-      if (formStep === FORM_STEPS.length - 1) { void generate(); return; }
+      if (formStep === FORM_STEPS.length - 1) {
+        if (needsBalance) push('pricing');
+        else void generate();
+        return;
+      }
       if (!canContinue) return;
       if (formStep === 0 && photoKind === 'cropped' && !crop && boundaryDraft) {
         advanceAfterCrop.current = true;
@@ -175,15 +187,29 @@ export function ScreenSmilePreview() {
   } : null);
 
   useEffect(() => {
-    if (!editing) return;
+    if (!active || !editing) return;
     window.scrollTo({ top: 0, behavior: 'auto' });
     stepHeading.current?.focus({ preventScroll: true });
-  }, [formStep, editing]);
+  }, [formStep, editing, active]);
 
   useEffect(() => () => { if (photo) URL.revokeObjectURL(photo.url); }, [photo]);
   useEffect(() => () => { if (cropPreviewUrl) URL.revokeObjectURL(cropPreviewUrl); }, [cropPreviewUrl]);
   useEffect(() => () => { if (resultUrl) URL.revokeObjectURL(resultUrl); }, [resultUrl]);
   useEffect(() => () => { normalizingRevision.current++; submitController.current?.abort(); }, []);
+
+  const syncBilling = useCallback((result: SmileJobStatus) => {
+    if (result.billing) setBilling(result.billing);
+    if (result.balance !== undefined) setUser({ credits: result.balance });
+  }, [setUser]);
+
+  useEffect(() => {
+    if (!billing) return;
+    let active = true;
+    void api.me().then((profile) => {
+      if (active && profile?.user && profile.user.telegramId === user.telegramId) setUser({ credits: profile.user.credits });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [billing, setUser, user.telegramId]);
 
   useEffect(() => {
     if (!photo || !editing) return;
@@ -230,6 +256,7 @@ export function ScreenSmilePreview() {
         try {
           const result = await getSmileJobStatus(jobId, controller.signal);
           if (controller.signal.aborted) return;
+          syncBilling(result);
           if (result.status === 'done') {
             setFinishing(true);
             const edited = await loadSmileResultBlob(result, controller.signal);
@@ -265,7 +292,7 @@ export function ScreenSmilePreview() {
         } catch (err) {
           if (controller.signal.aborted) return;
           const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
-          if (err instanceof SmilePreviewError && err.status === 404) {
+          if (err instanceof SmilePreviewError && [404, 410].includes(err.status)) {
             setError(smileErrorMessage(err)); setPhase('failed'); return;
           }
           if (code === 'output_dimensions' || code === 'crop_unavailable') {
@@ -285,7 +312,7 @@ export function ScreenSmilePreview() {
       }
     })();
     return () => { controller.abort(); clearTimeout(wake); stopWait?.(); };
-  }, [allowed, phase, jobId]);
+  }, [allowed, phase, jobId, syncBilling]);
 
   async function pickPhoto(file: Blob | undefined, reflectHorizontally = false) {
     if (!file || busy) return;
@@ -359,7 +386,11 @@ export function ScreenSmilePreview() {
     setError(''); setUploadProgress(5); setFinishing(false); setProcessingStage('submitting'); setPhase('uploading');
     let preparedId: string | null = null;
     try {
-      const prepared = await prepareSmileJob(controller.signal, user.smileProvider ?? 'polza');
+      const prepared = await prepareSmileJob(controller.signal, user.smileProvider ?? 'polza', smileCost);
+      if (prepared.generationCost !== smileCost) {
+        await deleteSmileJob(prepared.jobId, controller.signal).catch(() => {});
+        throw new SmilePreviewError('smile_price_changed');
+      }
       if (!prepared.rehabilitationModes?.includes(mode) || (shape === 'natural' && !prepared.shapes?.includes('natural'))) {
         await deleteSmileJob(prepared.jobId, controller.signal).catch(() => {});
         throw new SmilePreviewError('smile_update_required');
@@ -382,11 +413,24 @@ export function ScreenSmilePreview() {
         uploadSmilePng(prepared.photo.uploadUrl, crop.photo, prepared.encryption, preparedId, 'photo', controller.signal, (fraction) => reportUpload('photo', fraction)),
         uploadSmilePng(prepared.mask.uploadUrl, crop.mask, prepared.encryption, preparedId, 'mask', controller.signal, (fraction) => reportUpload('mask', fraction)),
       ]);
-      await generateSmilePreview(preparedId, settings, controller.signal);
-      if (!controller.signal.aborted) setPhase('processing');
+      const result = await generateSmilePreview(preparedId, settings, controller.signal, smileCost);
+      if (!controller.signal.aborted) {
+        syncBilling(result);
+        setPhase('processing');
+      }
     } catch (err) {
       if (!controller.signal.aborted) {
+        if (err instanceof SmilePreviewError && err.balance !== undefined) setUser({ credits: err.balance });
         setError(smileErrorMessage(err));
+        if (preparedId && err instanceof SmilePreviewError && ['insufficient_generations', 'smile_price_changed'].includes(err.code)) {
+          await deleteSmileJob(preparedId, controller.signal).catch(() => {});
+          await deleteSmileLocalSource(preparedId).catch(() => {});
+          if (controller.signal.aborted) return;
+          rememberSmileJobId(null); setJobId(null); activeSource.current = null;
+          setConsent(false); setPhase('editing');
+          controller.abort();
+          return;
+        }
         // Keep the same task after ambiguous submission; never create a second paid generation automatically.
         setPhase(preparedId ? 'pending' : 'editing');
         controller.abort();
@@ -409,6 +453,7 @@ export function ScreenSmilePreview() {
       }
       if (controller.signal.aborted) return;
       rememberSmileJobId(null); setJobId(null); setPhase('editing');
+      setBilling(undefined);
       setFormStep(0);
       activeSource.current = null; setResultUrl(''); setConsent(false); setCropOnlyResult(false);
       advanceAfterCrop.current = false;
@@ -433,7 +478,7 @@ export function ScreenSmilePreview() {
 
   return <Screen>
     <div className="smile-page">
-      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot mono">ДЕМО · ПО ПРИГЛАШЕНИЮ</span></div>
+      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{priceLabel || 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
       {allowed && editing && <div className="smile-wizard-step"><StepBadge n={formStep + 1} total={FORM_STEPS.length} /></div>}
       <header className="smile-hero">
         <span className="smile-eyebrow mono">LABFRAME · SMILE STUDIO</span>
@@ -445,6 +490,7 @@ export function ScreenSmilePreview() {
       {!balanceLoaded ? <div className="smile-status" role="status">Проверяем доступ…</div> : !allowed ?
         <div className="smile-status"><h2>Закрытый тест</h2><p>{!isSmilePreviewReady() ? 'Для примерки нужно подключение к серверу. Откройте рабочее мини-приложение в Telegram.' : 'Доступ к примерке выдаёт администратор. После приглашения откройте приложение заново.'}</p><button type="button" className="smile-secondary" onClick={() => reset('home')}>На главную</button></div> : <>
         {error && <div className="smile-error" role="alert">{error}</div>}
+        {billing === 'refunded' && <p className="smile-billing-receipt" role="status">3 генерации вернулись на баланс.</p>}
         {!localSourceSaved && <p className="smile-error" role="status">Браузер не сохранил исходник для возврата к примерке. Не закрывайте эту страницу до скачивания полного фото.</p>}
 
         {busy && <div className="smile-status" role="status" aria-live="polite">
@@ -472,12 +518,17 @@ export function ScreenSmilePreview() {
           {photo && !cropOnlyResult && <label className="smile-comparison-control">До <input type="range" min="0" max="100" value={comparison} onChange={(event) => setComparison(Number(event.target.value))} aria-label="Граница сравнения до и после" /> После</label>}
           {cropOnlyResult && <p className="smile-hint">Исходник больше недоступен на этом устройстве, поэтому показан только фрагмент. Полное фото на сервер не отправлялось.</p>}
           <p className="smile-hint">Перед использованием проверьте форму, цвет и границы зубов.</p>
+          {billing === 'charged' && <p className="smile-billing-receipt">За примерку списано 3 генерации.</p>}
           <div className="smile-actions"><button type="button" className="smile-primary" onClick={() => void download()} disabled={downloading || deleting}>{downloading ? 'Скачиваем…' : cropOnlyResult ? 'Скачать фрагмент PNG' : 'Скачать PNG'}</button><button type="button" className="smile-secondary" disabled={deleting} onClick={newPreview}>Настроить новую примерку</button><button type="button" className="smile-text-button" disabled={deleting} onClick={() => void removePreview()}>{deleting ? 'Удаляем…' : 'Удалить примерку'}</button></div>
           <p className="smile-micro">Удаление очищает файлы LabFrame и локальный исходник этой примерки. Оно не распространяется на фрагмент у внешнего AI.</p>
         </section>}
 
         {editing && <>
           {formStep === 0 && <>
+          {needsBalance && <div className="smile-balance-warning">
+            <p>Для примерки нужно {priceLabel}. На балансе {user.credits} {pluralGenerations(user.credits)}.</p>
+            <button type="button" className="smile-secondary" onClick={() => push('pricing')}>Пополнить баланс</button>
+          </div>}
           <FormSection step="01" title="Начнём с фотографии">
             {cameraOpen ? <SmileSelfieCamera onCapture={(file) => void pickPhoto(file)} onClose={() => setCameraOpen(false)} /> : <>
             <input ref={fileInput} className="smile-file-input" type="file" accept="image/*" onChange={(event) => { void pickPhoto(event.target.files?.[0]); event.target.value = ''; }} disabled={normalizing} aria-label="Выбрать фотографию пациента" />
@@ -542,7 +593,11 @@ export function ScreenSmilePreview() {
               <div className="smile-summary"><span>Режим</span><strong>{MODES.find((option) => option.id === mode)?.label}</strong><span>Челюсти</span><strong>Верхняя и нижняя · только видимые зубы</strong><span>Цвет</span><strong>{shade}</strong><span>Форма</span><strong>{SHAPES.find((option) => option.id === shape)?.label}</strong></div>
               <details className="smile-details smile-privacy"><summary>На сервер — только область рта</summary><p>Для возврата к задаче исходник сохраняется только в браузере этого устройства. Он доступен для вклейки 24 часа; после этого очищается при следующем обращении к примерке. Удаление примерки очищает его сразу.</p><p>Фрагмент и результат хранятся в LabFrame зашифрованными. Внешний AI видит фрагмент; он может оставаться узнаваемым. {user.smileProvider === 'fal' ? 'Обработка — fal.ai.' : 'Обработка — Polza.ai.'} У внешнего сервиса свои условия хранения и удаления.</p></details>
               <label className="smile-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>У меня есть разрешение использовать это фото и передать показанный фрагмент улыбки внешнему AI.</span></label>
-              <p className="smile-cost-note">В закрытом тесте примерки не списываются с вашего баланса генераций.</p>
+              {priceLabel ? <div className="smile-checkout">
+                <div><span>Стоимость примерки</span><strong>{priceLabel}</strong></div>
+                <div><span>На балансе</span><strong>{user.credits} {pluralGenerations(user.credits)}</strong></div>
+                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : 'Если примерка завершится технической ошибкой, генерации вернутся на баланс.'}</p>
+              </div> : <p className="smile-cost-note">В закрытом тесте примерки не списываются с вашего баланса генераций.</p>}
               {cropState !== 'ready' && <p className="smile-micro" role="status">Вернитесь на шаг «Фото улыбки» и подготовьте область рта.</p>}
               {cropState === 'ready' && !consent && <p className="smile-micro">Для запуска отметьте согласие на обработку фото.</p>}
             </FormSection>

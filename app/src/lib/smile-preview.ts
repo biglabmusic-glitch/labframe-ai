@@ -1,4 +1,5 @@
 import { WebApp } from '../telegram/webapp';
+export { readSmileJobId, rememberSmileJobId } from './smile-job-id';
 import { decryptSmileImage, encryptSmileImage, type SmileEncryption, type SmileImageKind } from './smile-crypto';
 
 export const UPPER_TEETH = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26] as const;
@@ -33,6 +34,7 @@ export interface SmilePreparedJob {
   encryption: SmileEncryption;
   rehabilitationModes?: SmileRehabilitationMode[];
   shapes?: SmileShape[];
+  generationCost?: number;
 }
 export interface SmileJobStatus {
   jobId: string;
@@ -41,38 +43,20 @@ export interface SmileJobStatus {
   resultUrl?: string;
   encryption?: SmileEncryption;
   error?: string;
+  billing?: 'reserved' | 'charged' | 'refunded';
+  balance?: number;
 }
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
 const ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY ?? '';
 const REQUEST_TIMEOUT_MS = 25_000;
-const JOB_STORAGE_KEY = 'labframe.smilePreview.jobId';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isSmilePreviewReady(): boolean {
   return Boolean(API_BASE);
 }
 
-export function readSmileJobId(): string | null {
-  try {
-    const id = sessionStorage.getItem(JOB_STORAGE_KEY);
-    return id && UUID.test(id) ? id : null;
-  } catch {
-    return null;
-  }
-}
-
-/** This session key contains only an opaque ID. Local reconstruction images
- * are managed separately by smile-local-source, never by this API client. */
-export function rememberSmileJobId(id: string | null): void {
-  try {
-    if (id && UUID.test(id)) sessionStorage.setItem(JOB_STORAGE_KEY, id);
-    else sessionStorage.removeItem(JOB_STORAGE_KEY);
-  } catch { /* Storage may be unavailable in a WebView. */ }
-}
-
 export class SmilePreviewError extends Error {
-  constructor(public code: string, public status = 0) {
+  constructor(public code: string, public status = 0, public balance?: number) {
     super(code);
     this.name = 'SmilePreviewError';
   }
@@ -105,20 +89,23 @@ async function request<T>(body: unknown, signal?: AbortSignal): Promise<T> {
     body: JSON.stringify(body),
   }, signal);
   if (!response.ok) {
-    const payload: { error?: unknown; code?: unknown } = await response.json().catch(() => ({}));
+    const payload: { error?: unknown; code?: unknown; balance?: unknown } = await response.json().catch(() => ({}));
     const code = typeof payload.error === 'string' ? payload.error :
       typeof payload.code === 'string' ? payload.code : 'request_failed';
-    throw new SmilePreviewError(code, response.status);
+    const balance = typeof payload.balance === 'number' && Number.isInteger(payload.balance) ? payload.balance : undefined;
+    throw new SmilePreviewError(code, response.status, balance);
   }
   return response.json() as Promise<T>;
 }
 
-export function prepareSmileJob(signal?: AbortSignal, expectedProvider:'polza'|'fal'='polza'): Promise<SmilePreparedJob> {
-  return request({ action: 'prepare', consent: true, expectedProvider }, signal);
+export function prepareSmileJob(signal?: AbortSignal, expectedProvider:'polza'|'fal'='polza',
+  confirmedCost?: number): Promise<SmilePreparedJob> {
+  return request({ action: 'prepare', consent: true, expectedProvider, confirmedCost }, signal);
 }
 
-export function generateSmilePreview(jobId: string, settings: SmileSettings, signal?: AbortSignal): Promise<SmileJobStatus> {
-  return request({ action: 'generate', jobId, settings }, signal);
+export function generateSmilePreview(jobId: string, settings: SmileSettings, signal?: AbortSignal,
+  confirmedCost?: number): Promise<SmileJobStatus> {
+  return request({ action: 'generate', jobId, settings, confirmedCost }, signal);
 }
 
 export function getSmileJobStatus(jobId: string, signal?: AbortSignal): Promise<SmileJobStatus> {
@@ -268,6 +255,8 @@ export function smileErrorMessage(error: unknown): string {
     if (/decryption|encrypted_image/.test(error.code)) return 'Не удалось расшифровать результат. Проверьте статус примерки ещё раз.';
     if (error.code === 'processor_changed') return 'Сервис обработки изменился. Откройте примерку заново и проверьте условия перед согласием.';
     if (error.code === 'smile_update_required') return 'Новые режимы примерки ещё не включены на сервере. Попробуйте позже; фото не отправлено.';
+    if (error.code === 'smile_price_changed') return 'Откройте LabFrame заново, чтобы загрузить актуальные условия примерки.';
+    if (error.code === 'insufficient_generations') return 'Для примерки нужно 3 генерации. Пополните баланс.';
     if (error.code === 'job_processing' || error.status === 409) return 'Примерка ещё обрабатывается. Дождитесь завершения, затем удалите её.';
     if (error.code === 'download_failed') return 'Не удалось скачать PNG. Обновите временную ссылку и попробуйте ещё раз.';
     if (error.code === 'timeout') return 'Время ожидания модели истекло. Проверьте статус этой примерки перед новой попыткой.';

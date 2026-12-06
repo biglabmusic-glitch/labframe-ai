@@ -29,13 +29,15 @@ import { ScreenConsent } from './screens/ScreenConsent';
 import { ScreenPrivacy } from './screens/ScreenPrivacy';
 import { ScreenConsentDoc } from './screens/ScreenConsentDoc';
 import { ScreenSmileInviteNotice } from './screens/ScreenSmileInviteNotice';
+import { SmileReleaseNotice } from './components/SmileReleaseNotice';
+import { readSmileJobId } from './lib/smile-job-id';
 
 const SmilePreview = lazy(() => import('./screens/ScreenSmilePreview').then((m) => ({ default: m.ScreenSmilePreview })));
 
-function SmilePreviewEntry() {
+function SmilePreviewEntry({ active = true }: { active?: boolean } = {}) {
   const { user } = useApp();
-  if (!user.canSmilePreview) return <ScreenHome />;
-  return <Suspense fallback={<Splash />}><SmilePreview /></Suspense>;
+  if (!user.canSmilePreview && !readSmileJobId()) return <ScreenHome />;
+  return <Suspense fallback={<Splash />}><SmilePreview active={active} /></Suspense>;
 }
 
 const REGISTRY: Record<RouteId, () => JSX.Element> = {
@@ -64,10 +66,19 @@ const REGISTRY: Record<RouteId, () => JSX.Element> = {
   consentdoc:      ScreenConsentDoc,
 };
 
-function Root() {
-  const { route } = useRouter();
+function Root({ ready }: { ready: boolean }) {
+  const { route, push, history } = useRouter();
+  const { user } = useApp();
   const Screen = REGISTRY[route];
-  return <Screen />;
+  const showSmile = route === 'smile-preview';
+  const toppingUpForSmile = route === 'pricing' && history.at(-2) === 'smile-preview';
+  return <>
+    {(showSmile || toppingUpForSmile) && <div hidden={!showSmile}><SmilePreviewEntry active={showSmile} /></div>}
+    {!showSmile && <Screen />}
+    {ready && route === 'home' && user.telegramId && user.canSmilePreview && user.smileGenerationCost &&
+      <SmileReleaseNotice key={user.telegramId} accountId={user.telegramId} cost={user.smileGenerationCost}
+        onTry={() => push('smile-preview')} />}
+  </>;
 }
 
 /**
@@ -80,7 +91,7 @@ function Root() {
  * решив раньше времени, мы показали бы экран согласия тому, кто его давно дал.
  * Пустоты на экране при этом нет — сверху ещё висит сплэш.
  */
-function AppRouter() {
+function AppRouter({ ready }: { ready: boolean }) {
   const { user, onboarded, consentAt, consentKnown, balanceLoaded, balanceKnown, syncing, startupError, retryStartup } = useApp();
   const [inviteDismissed, setInviteDismissed] = useState(false);
   const inviteLaunch = !inviteDismissed && getStartParam().startsWith('smile_');
@@ -111,7 +122,7 @@ function AppRouter() {
     : onboarded ? 'home' : 'welcome';
   return (
     <RouterProvider initial={initial}>
-      <Root />
+      <Root ready={ready} />
     </RouterProvider>
   );
 }
@@ -129,7 +140,7 @@ export default function App() {
 
   return (
     <AppProvider>
-      <AppRouter />
+      <AppRouter ready={!booting} />
       {booting && <Splash />}
     </AppProvider>
   );
