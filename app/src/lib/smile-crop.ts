@@ -1,5 +1,5 @@
 import {
-  compositeSmileCropPixels, locateManualSmileCrop, locateSmileCrop, smileCropMask, SmileCropError,
+  compositeSmileCropPixels, locateManualSmileCrop, locateSmileCrop, smileCropMask, SmileCropError, validateSmileCropGeometry,
   type SmileCropGeometry, type SmileCropPoint,
 } from './smile-crop-geometry';
 import { smileCropQualityHints } from './smile-crop-quality';
@@ -131,7 +131,30 @@ export async function prepareSmileCrop(photo: SmileCropPhoto, signal?: AbortSign
   } finally { releaseCropImage(bitmap); }
 }
 
-/** Reconstruct the full result locally; the full original is never an upload. */
+/** Optional Telegram background delivery. Remove the entire mouth rectangle and all metadata.
+ * Only the separately encrypted, authenticated frame upload may carry this data. */
+export async function telegramFrame(original: SmileCropPhoto, crop: SmileCropGeometry, signal?: AbortSignal): Promise<Blob> {
+  validateSmileCropGeometry(crop);
+  signal?.throwIfAborted();
+  const source = await decodeCropImage(original.blob);
+  try {
+    if (source.width !== crop.sourceWidth || source.height !== crop.sourceHeight ||
+      Math.max(source.width, source.height) > 1600 || Math.max(source.width,source.height) > 20 * Math.min(source.width,source.height))
+      throw new SmileCropError('output_dimensions');
+    const full = canvas(source.width,source.height);
+    full.context.drawImage(source,0,0);
+    const {x,y,width,height} = crop.region;
+    full.context.fillStyle = '#000';
+    full.context.fillRect(x,y,width,height);
+    const header = new DataView(new ArrayBuffer(20));
+    header.setUint32(0,0x4c465032);
+    [x,y,width,height,crop.offsetX,crop.offsetY,crop.width,crop.height].forEach((v,i) => header.setUint16(4+i*2,v));
+    const image=await png(full.image,signal);
+    return new Blob([header.buffer,image],{type:'application/octet-stream'});
+  } finally { releaseCropImage(source); }
+}
+
+/** Reconstruct the full result locally for comparison and PNG download. */
 export async function compositeSmileCrop(original: SmileCropPhoto, generated: Blob,
   prepared: SmileCropGeometry, signal?: AbortSignal): Promise<Blob> {
   signal?.throwIfAborted();

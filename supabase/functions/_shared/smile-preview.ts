@@ -181,6 +181,7 @@ export function smilePaths(userId: number, jobId: unknown) {
     photo: `${base}/source.enc`,
     mask: `${base}/mask.enc`,
     result: `${base}/result.enc`,
+    frame: `${base}/frame.enc`,
     manifest: `${base}/manifest.json`,
     running: `${base}/running.json`,
   };

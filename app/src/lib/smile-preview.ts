@@ -29,6 +29,7 @@ export interface NormalizedSmilePhoto {
 }
 export interface SmilePreparedJob {
   background?: boolean;
+  portraitEnabled?: boolean;
   jobId: string;
   photo: { uploadUrl: string; path: string };
   mask: { uploadUrl: string; path: string };
@@ -38,6 +39,8 @@ export interface SmilePreparedJob {
   generationCost?: number;
 }
 export interface SmileJobStatus {
+  portraitEnabled?: boolean;
+  portraitReceipt?: string;
   generationCost?: number;
   jobId: string;
   status: 'prepared' | 'processing' | 'done' | 'failed';
@@ -106,8 +109,23 @@ export function prepareSmileJob(signal?: AbortSignal, expectedProvider:'polza'|'
 }
 
 export function generateSmilePreview(jobId: string, settings: SmileSettings, signal?: AbortSignal,
-  confirmedCost?: number, delivery?: 'link-v1' | 'photo-v1'): Promise<SmileJobStatus> {
-  return request({ action: 'generate', jobId, settings, confirmedCost, delivery }, signal);
+  confirmedCost?: number, delivery?: 'link-v1' | 'portrait-v2'): Promise<SmileJobStatus> {
+  return request({ action: 'generate', jobId, settings, confirmedCost, delivery,
+    ...(delivery==='portrait-v2'?{portraitConsent:'portrait-v2'}:{}) }, signal);
+}
+
+export async function uploadTelegramFrame(jobId:string, frame:Blob, signal?:AbortSignal, progress?:(n:number)=>void) {
+  const info = await request<{jobId?:string; encryption?:SmileEncryption; uploadUrl?:string; receipt?:string; stored?:boolean}>(
+    {action:'portrait-upload',jobId,portraitConsent:'portrait-v2'},signal);
+  if (info.receipt) return info.receipt;
+  if (info.jobId !== jobId) throw new SmilePreviewError('upload_failed');
+  if (!info.stored) {
+    if (!info.uploadUrl || !info.encryption) throw new SmilePreviewError('upload_failed');
+    await uploadSmilePng(info.uploadUrl,frame,info.encryption,jobId,'frame',signal,progress);
+  }
+}
+export function sendExistingPortrait(jobId:string, signal?:AbortSignal) {
+  return request<{receipt:string}>({action:'portrait-send',jobId,portraitConsent:'portrait-v2'},signal);
 }
 
 export function latestSmileJob(signal: AbortSignal): Promise<{jobId: string | null; status?: 'done' | 'processing'}> {

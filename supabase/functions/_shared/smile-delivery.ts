@@ -1,7 +1,7 @@
 // Outgoing messages are limited to a single owner's private chat. No source URL or decryption key.
-export type SmileDelivery = "none" | "link-v1" | "photo-v1";
+export type SmileDelivery = "none" | "link-v1" | "photo-v1" | "portrait-v2";
 export function deliveryChoice(value: unknown): SmileDelivery {
-  if (value === "photo-v1" || value === "link-v1") return value;
+  if (value === "photo-v1" || value === "link-v1" || value === "portrait-v2") return value;
   return "none";
 }
 type Receipt = { status: "sent"; messageId: number } | {
@@ -26,7 +26,7 @@ export async function deliverSmile(
       .test(job.id) ||
     deliveryChoice(job.mode) === "none" || ![0, 3].includes(job.cost)
   ) return { status: "rejected" };
-  const photo = !job.failed && job.mode === "photo-v1";
+  const photo = !job.failed && (job.mode === "photo-v1" || job.mode === "portrait-v2");
   if (
     photo && (!png || png.byteLength > 10_000_000 || png.byteLength < 8 ||
       ![137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => png[i] === b))
@@ -36,7 +36,7 @@ export async function deliverSmile(
       (job.cost === 0
         ? "Бесплатная попытка сохранена."
         : "3 генерации вернулись на баланс.")
-    : (photo
+    : (job.mode === "portrait-v2" ? "Примерка улыбки готова. На фото — полный кадр." : photo
       ? "Примерка улыбки готова. На фото — обработанный фрагмент."
       : "Примерка улыбки готова.") +
       " Откройте результат на том же устройстве для сравнения с исходным снимком. Результат доступен до 24 часов.";

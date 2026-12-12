@@ -21,7 +21,7 @@ Deno.serve(async (req) => {
     const paths = data.map((row: { name: string }) => row.name);
     // Defense in depth: even an unexpected RPC result cannot delete normal photos.
     if (paths.some((path: unknown) => typeof path !== 'string' ||
-      !/^\d+\/smile-pilot\/[0-9a-f-]{36}\/(source\.enc|mask\.enc|result\.enc|manifest\.json|running\.json)$/.test(path))) {
+      !/^\d+\/smile-pilot\/[0-9a-f-]{36}\/(source\.enc|mask\.enc|result\.enc|frame\.enc|manifest\.json|running\.json)$/.test(path))) {
       return reply({ error: 'cleanup_unavailable' }, 503);
     }
     if (!paths.length) return reply({ deleted });

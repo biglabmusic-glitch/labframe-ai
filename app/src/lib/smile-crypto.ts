@@ -3,7 +3,7 @@ export interface SmileEncryption {
   key: string;
 }
 
-export type SmileImageKind = 'photo' | 'mask' | 'result';
+export type SmileImageKind = 'photo' | 'mask' | 'result' | 'frame';
 
 const ENVELOPE_VERSION = 1;
 const IV_BYTES = 12;

@@ -35,7 +35,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   const originalFetch = globalThis.fetch;
   const originalServe = Deno.serve;
   const environment = {
-    INTERNAL_SECRET:'fixture-internal', SMILE_BACKGROUND:'0',
+    INTERNAL_SECRET:'fixture-internal', SMILE_BACKGROUND:'0', SMILE_TELEGRAM_PORTRAIT:'0',
     SUPABASE_URL: origin, SUPABASE_ANON_KEY: 'fixture-anon', SUPABASE_SERVICE_ROLE_KEY: 'fixture-service',
     REPLICATE_API_TOKEN: 'fixture-replicate', POLZA_API_KEY: 'fixture-polza', BOT_TOKEN: fixtureToken,
     ADMIN_IDS: '101', SMILE_ENCRYPTION_KEY: btoa('m'.repeat(32)), POLZA_MEDIA_BASE_URL: 'https://polza.ai/api/v1',
@@ -45,6 +45,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   for (const [name, value] of Object.entries(environment)) Deno.env.set(name, value);
   const objects = new Map<string, Uint8Array>();
   const queue=new Map<string,Record<string,string>>();
+  const sentImages:Uint8Array[]=[];
   const outgoing:{to:number;photo:boolean;spoiler:boolean;markup:string}[]=[];
   const ledger = new Map<string, { user: number; price: number; state: 'reserved' | 'charged' | 'refunded' }>();
   const balances = new Map<number, number>();
@@ -73,6 +74,13 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       const id = Number(url.searchParams.get('id')?.replace('eq.', ''));
       return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,bot_blocked_at:null,consent_at:new Date().toISOString(),consent_version:id === 106 ? 2 : 3 }]);
     }
+    if(url.origin===origin && url.pathname==='/rest/v1/rpc/request_smile_portrait'){
+      const {p_owner,p_job}=await request.json();
+      const bill=ledger.get(p_job);
+      if(bill?.user!==p_owner || bill?.state!=='charged') return Response.json('denied');
+      Object.assign(queue.get(p_job)!,{delivery:'portrait-v2',receipt:'pending'});
+      return Response.json('pending');
+    }
     if(url.origin===origin && url.pathname==='/rest/v1/smile_dispatch') {
       if(request.method==='POST'){
         const row=await request.json();
@@ -99,6 +107,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       const form=await request.formData();
       const to=Number(form.get('chat_id'));
       const photo=form.get('photo') instanceof Blob;
+      if(photo)sentImages.push(new Uint8Array(await (form.get('photo') as Blob).arrayBuffer()));
       outgoing.push({to,photo,spoiler:form.get('has_spoiler')==='true',markup:String(form.get('reply_markup'))});
       return Response.json({ok:true,result:{message_id:25,chat:{type:'private',id:to},photo:photo?[{}]:undefined}});
     }
@@ -669,6 +678,55 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
           assert(msg.markup.includes('try_result_'+jobId));
           assertEquals(queue.get(jobId)?.receipt,'sent');
         }
+      }
+      Deno.env.set('SMILE_TELEGRAM_PORTRAIT','1');
+      providerSubmissionMode='pending';providerReady=true;
+      for(const after of [false,true]){
+        const id=await prepare(103,3);
+        const count=providerCalls,outbox=outgoing.length,balance=balances.get(103)!;
+        const send={action:'generate',jobId:id,confirmedCost:3,delivery:after?'link-v1':'portrait-v2',
+          settings:{rehabilitationMode:'total',shape:'natural',shade:'A1',zenithMode:'preserve',translucency:'natural'}};
+        const opt={jobId:id,portraitConsent:'portrait-v2'};
+        if(after){
+          await call(103,send);await tick(id);await tick(id);
+          assertEquals(outgoing.at(-1)?.photo,false);
+        }else{
+          assertEquals((await call(103,send)).status,403);
+          assertEquals(providerCalls,count);
+        }
+        assertEquals((await call(103,{action:'portrait-upload',jobId:id})).status,403);
+        assertEquals((await call(102,{action:'portrait-upload',...opt})).status,404);
+        const upload=await (await call(103,{action:'portrait-upload',...opt})).json();
+        assertEquals(upload.jobId,id);
+        const header=new DataView(new ArrayBuffer(20));header.setUint32(0,0x4c465032);
+        [33,58,64,64,0,0,64,64].forEach((v,i)=>header.setUint16(4+i*2,v));
+        const bg=new Image(144,192).fill(0x435465ff);
+        for(let x=33;x<97;x++)for(let y=58;y<122;y++)bg.setPixelAt(x+1,y+1,0x000000ff);
+        const encrypted=await encryptSmileImage(new Blob([header.buffer,copiedBuffer(await bg.encode())]),upload.encryption,id,'frame');
+        const path='103/smile-pilot/'+id+'/frame.enc';
+        objects.set(path,new Uint8Array(await encrypted.arrayBuffer()));
+        if(after){
+          assertEquals((await call(103,{action:'portrait-send',...opt})).status,200);
+        }else{
+          assertEquals((await call(103,{...send,...opt})).status,200);
+          await tick(id);
+        }
+        await Promise.all([tick(id),tick(id)]);
+        await tick(id);
+        assertEquals(queue.get(id)?.receipt,'sent');
+        assertEquals(objects.has(path),false);
+        assertEquals(outgoing.length,outbox+(after?2:1));
+        assertEquals(outgoing.at(-1)?.to,103);
+        assertEquals(outgoing.at(-1)?.photo,true);
+        const full=await Image.decode(sentImages.at(-1)!);
+        assertEquals([full.width,full.height],[144,192]);
+        assertEquals(full.getPixelAt(1,1),0x435465ff);
+        assertEquals(full.getPixelAt(34,59),0xaabbccff);
+        assertEquals(full.getPixelAt(60,102),0x112233ff);
+        const duplicate=await (await call(103,{action:'portrait-send',...opt})).json();
+        assertEquals(duplicate.receipt,'sent');
+        assertEquals(providerCalls,count+1);
+        assertEquals(balances.get(103),balance-3);
       }
     });
   } finally {

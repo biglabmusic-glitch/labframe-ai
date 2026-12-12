@@ -35,6 +35,7 @@ export async function enqueue(
   const { error } = await db.from("smile_dispatch").insert({
     job_id: id,
     payload: btoa(String.fromCharCode(...cipher)),
+    ...(delivery==="portrait-v2"?{portrait_requested_at:new Date().toISOString()}:{}),
     delivery,
   });
   if (error) throw new SmileError("storage_error", 503);
@@ -87,6 +88,7 @@ export async function readWorkerJob(id: string) {
     expires: Date.parse(bill.expires_at),
     payload: work?.submitted_at ? null : work?.payload as string | null,
     mode: deliveryChoice(work?.delivery),
+    receipt: work?.receipt as string | undefined,
     pending: work?.receipt === "pending" &&
       Date.parse(work.queued_at) > Date.now() - 3600000,
   };
@@ -101,7 +103,7 @@ export async function cancelDelivery(id: string) {
 
 export async function notifyOwner(
   id: string,
-  loadResult: (owner: number) => Promise<Uint8Array>,
+  loadResult: (owner: number, full: boolean) => Promise<Uint8Array>,
 ) {
   const job = await readWorkerJob(id);
   if (
@@ -109,8 +111,8 @@ export async function notifyOwner(
     !["charged", "refunded"].includes(job.state)
   ) return;
   const failed = job.state === "refunded";
-  const png = !failed && job.mode === "photo-v1"
-    ? await loadResult(job.owner)
+  const png = !failed && (job.mode === "photo-v1" || job.mode === "portrait-v2")
+    ? await loadResult(job.owner, job.mode === "portrait-v2")
     : undefined;
   const { data: user, error: userError } = await db.from("users").select(
     "banned,bot_blocked_at,consent_version,consent_at",

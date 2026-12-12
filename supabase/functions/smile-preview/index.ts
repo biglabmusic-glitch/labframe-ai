@@ -1,4 +1,5 @@
 // Private, per-owner jobs. Telegram delivery is a separate choice for each new image.
+import { composePortrait, FRAME_LIMIT, inspectPortrait } from '../_shared/smile-portrait.ts';
 import { deliveryChoice } from '../_shared/smile-delivery.ts';
 import { backgroundEnabled, internalRequest, readWorkerJob, restoreSettings, enqueue, claimSubmission, acknowledged, cancelDelivery, notifyOwner } from './worker.ts';
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
@@ -135,6 +136,7 @@ async function statusResponse(paths: Paths, manifest: ActiveSmile): Promise<Resp
     return privateJson({
       jobId: manifest.jobId, status: 'done', resultUrl: data.signedUrl,
       encryption: smileEncryption(await jobKey(manifest.userId, manifest.jobId)),
+      ...(fullFrameEnabled() ? {portraitEnabled:true,portraitReceipt:await portraitReceipt(manifest).catch(()=>undefined)} : {}),
       ...billing,
     });
   }
@@ -169,7 +171,7 @@ async function removeJob(paths: Paths): Promise<void> {
     // running.json — маленькая tombstone/оплаченный замок. Не удаляем её здесь:
     // generate мог уже прочитать prepared, а signed upload ещё может быть действителен.
     // Отдельный sweep удалит оставшиеся метаданные после истечения срока загрузки.
-    paths.photo, paths.mask, paths.result, paths.manifest,
+    paths.photo, paths.mask, paths.result, paths.manifest, paths.frame,
   ]));
   if (error) throw new SmileError('storage_error', 503);
 }
@@ -299,6 +301,48 @@ async function resumeJob(paths: Paths, manifest: ActiveSmile): Promise<ActiveSmi
   return await recover(paths, await loadManifest(paths, manifest.userId, manifest.jobId));
 }
 
+const fullFrameEnabled = () => backgroundEnabled() && Deno.env.get('SMILE_TELEGRAM_PORTRAIT') === '1';
+
+async function readFrame(paths:Paths,owner:number,id:string) {
+  const object=await download(paths.frame,'missing_upload');
+  if(object.size>FRAME_LIMIT+SMILE_CIPHER_OVERHEAD)throw new SmileError('image_too_large');
+  return decryptSmileBytes(new Uint8Array(await object.arrayBuffer()),await jobKey(owner,id),id,'frame');
+}
+
+async function portraitReceipt(manifest:SmileManifest) {
+  const task=await readWorkerJob(manifest.jobId);
+  if (task && task.owner!==manifest.userId) throw new SmileError('permission_required',403);
+  return task?.mode==='portrait-v2'?task.receipt:undefined;
+}
+
+async function handlePortrait(paths:Paths,current:ActiveSmile,body:Record<string,unknown>) {
+  if(!fullFrameEnabled() || current.generationCost===undefined || body.portraitConsent!=='portrait-v2')
+    throw new SmileError('permission_required',403);
+  const finished=current.status==='done' && current.billing==='charged';
+  if(!finished && current.status!=='prepared')throw new SmileError('processing_active',409);
+  const jobId=current.jobId, userId=current.userId;
+  const receipt=finished?await portraitReceipt(current):undefined;
+  if(receipt)return privateJson({receipt});
+  if(body.action==='portrait-upload'){
+    await requireRate(userId,'smile-portrait',40);
+    const {data:files,error:listError}=await io(db.storage.from(BUCKET).list(paths.base,{limit:10}));
+    if(listError||!files)throw new SmileError('storage_error',503);
+    if(files.some(f=>f.name==='frame.enc')){
+      inspectPortrait(await readFrame(paths,userId,jobId));
+      return privateJson({jobId,stored:true});
+    }
+    const {data,error}=await io(db.storage.from(BUCKET).createSignedUploadUrl(paths.frame,{upsert:false}));
+    if(error||!data)throw new SmileError('storage_error',503);
+    return privateJson({jobId,uploadUrl:data.signedUrl,encryption:smileEncryption(await jobKey(userId,jobId))});
+  }
+  if(!finished)throw new SmileError('result_missing',409);
+  inspectPortrait(await readFrame(paths,userId,jobId));
+  const {data,error}=await io(db.rpc('request_smile_portrait',{p_owner:userId,p_job:jobId}));
+  if(error||typeof data!=='string')throw new SmileError('storage_error',503);
+  if(data==='denied')throw new SmileError('permission_required',403);
+  return privateJson({receipt:data});
+}
+
 async function processBackground(req:Request):Promise<Response> {
   if(!internalRequest(req)||!backgroundEnabled())return privateJson({error:'forbidden'},403);
   try {
@@ -320,14 +364,23 @@ async function processBackground(req:Request):Promise<Response> {
         await runJob(paths,raw,settings,true);
       }
     }
-    await notifyOwner(jobId,async(owner)=>{
+    if(job.mode==='portrait-v2' && !fullFrameEnabled()) return privateJson({state:'paused'});
+    await notifyOwner(jobId,async(owner,full)=>{
       const manifest=await recover(paths,await loadManifest(paths,owner,jobId));
       if(manifest.status!=='done'||manifest.billing!=='charged'||manifest.generationCost!==job.cost)
         throw new SmileError('result_missing');
       const cipher=await download(paths.result,'result_missing');
       if(cipher.size>SMILE_MAX_BYTES+SMILE_CIPHER_OVERHEAD)throw new SmileError('image_too_large');
-      return decryptSmileBytes(new Uint8Array(await cipher.arrayBuffer()),await jobKey(owner,jobId),jobId,'result');
+      const png=await decryptSmileBytes(new Uint8Array(await cipher.arrayBuffer()),await jobKey(owner,jobId),jobId,'result');
+      if(!full)return png;
+      return composePortrait(await readFrame(paths,owner,jobId),png);
     });
+    if(job.mode==='portrait-v2') {
+      const latest=await readWorkerJob(jobId);
+      if(latest && !latest.pending && latest.receipt!=='sending') {
+        await db.storage.from(BUCKET).remove([paths.frame]);
+      }
+    }
     return privateJson({ok:true});
   } catch (error) {return privateJson({error:safeSmileError(error).code},503);}
 }
@@ -350,7 +403,8 @@ Deno.serve(async (req) => {
     const { data: bucket, error: bucketError } = await io(db.storage.getBucket(BUCKET));
     if (bucketError || !bucket || bucket.public !== false) throw new SmileError('private_storage_required', 503);
 
-    if ((body.action === 'prepare' || body.action === 'generate' || body.action === 'latest') && (!row?.consent_at || row.consent_version !== CURRENT_CONSENT_VERSION)) {
+    const portraitAction=body.action==='portrait-upload'||body.action==='portrait-send';
+    if ((portraitAction || body.action === 'prepare' || body.action === 'generate' || body.action === 'latest') && (!row?.consent_at || row.consent_version !== CURRENT_CONSENT_VERSION)) {
       throw new SmileError('permission_required', 403);
     }
     if (body.action === 'latest') {
@@ -401,7 +455,7 @@ Deno.serve(async (req) => {
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.mask, { upsert: false })),
       ]);
       if (photo.error || mask.error || !photo.data || !mask.data) throw new SmileError('storage_error', 503);
-      return privateJson({ jobId, encryption, background:paidRelease && backgroundEnabled(), rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
+      return privateJson({ jobId, encryption, background:paidRelease && backgroundEnabled(), portraitEnabled:paidRelease && fullFrameEnabled(), rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
         ...(paidRelease ? { generationCost } : {}),
         photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
     }
@@ -426,6 +480,7 @@ Deno.serve(async (req) => {
       throw new SmileError('expired', 410);
     }
     const current = await recover(paths, manifest);
+    if (portraitAction) return await handlePortrait(paths,current,body);
     if (body.action === 'delete') {
       if (current.status === 'processing') throw new SmileError('processing_active', 409);
       if (current.status === 'prepared') {
@@ -458,6 +513,11 @@ Deno.serve(async (req) => {
     const runtime = (globalThis as unknown as { EdgeRuntime?: { waitUntil: (work: Promise<unknown>) => void } }).EdgeRuntime;
     const durable=paidRelease && backgroundEnabled();
     const delivery=deliveryChoice(body.delivery);
+    if(delivery==='portrait-v2') {
+      if(!fullFrameEnabled()||body.portraitConsent!=='portrait-v2')throw new SmileError('permission_required',403);
+      // Verify that the encrypted frame belongs to this job before reserving any credits.
+      inspectPortrait(await readFrame(paths,userId,manifest.jobId));
+    }
     if (delivery!=='none' && (!durable||!settings.rehabilitationMode)) throw new SmileError('runtime_unavailable',503);
     if (!durable && !runtime?.waitUntil) throw new SmileError('runtime_unavailable', 503);
     await requireRate(userId, 'smile-generate', 20);

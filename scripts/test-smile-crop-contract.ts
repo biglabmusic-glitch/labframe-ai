@@ -1,6 +1,7 @@
 import { assert, assertEquals } from 'https://deno.land/std@0.224.0/assert/mod.ts';
 import { Image } from 'https://deno.land/x/imagescript@1.2.17/mod.ts';
 import { compositeSmileCropPixels, locateManualSmileCrop, locateSmileCrop, smileCropMask, type SmileCropPoint } from '../app/src/lib/smile-crop-geometry.ts';
+import { composePortrait } from '../supabase/functions/_shared/smile-portrait.ts';
 import { compositeSmile, decodeSmileInputs, smileProviderInputs } from '../supabase/functions/_shared/smile-preview.ts';
 
 /** Synthetic pixels and fixed approximate lip landmarks isolate the raster
@@ -55,6 +56,20 @@ Deno.test('synthetic fixture: mouth-only upload survives real backend framing/co
   const serverResult = await Image.decode(await compositeSmile(inputs, await generated.encode()));
   assertEquals([serverResult.width, serverResult.height], [g.width, g.height]);
   const fullResult = compositeSmileCropPixels(source.bitmap, serverResult.bitmap, g);
+  // Assemble the optional Telegram photo from the blanked outer frame, never the AI input.
+  const frame = new Image(600,400);
+  frame.bitmap.set(source.bitmap);
+  const r = g.region;
+  for (let y=r.y;y<r.y+r.height;y++) frame.bitmap.fill(0,(y*600+r.x)*4,(y*600+r.x+r.width)*4);
+  const bytes=await frame.encode();
+  const packet=new Uint8Array(20+bytes.length);
+  const view=new DataView(packet.buffer);
+  view.setUint32(0,0x4c465032);
+  [r.x,r.y,r.width,r.height,g.offsetX,g.offsetY,g.width,g.height].forEach((v,i)=>view.setUint16(4+2*i,v));
+  packet.set(bytes,20);
+  const rendered=await Image.decode(await composePortrait(packet,await serverResult.encode()));
+  assertEquals([rendered.width,rendered.height],[600,400]);
+  assert(rendered.bitmap.every((value,i)=>value===fullResult[i]),'Telegram composition differs from the local photo');
   let protectedPixels = 0, changedMouthPixels = 0, upperChanges = 0, lowerChanges = 0;
   for (let y = 0; y < source.height; y++) for (let x = 0; x < source.width; x++) {
     const i = (y * source.width + x) * 4, localX = x - g.region.x + g.offsetX, localY = y - g.region.y + g.offsetY;
