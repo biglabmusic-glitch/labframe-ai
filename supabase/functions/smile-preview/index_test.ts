@@ -81,6 +81,13 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       Object.assign(queue.get(p_job)!,{delivery:'portrait-v2',receipt:'pending'});
       return Response.json('pending');
     }
+    if (url.origin === origin && url.pathname === '/rest/v1/rpc/remember_smile_task') {
+      const {p_job, p_cipher} = await request.json();
+      const row = queue.get(p_job);
+      if (!row?.submitted_at || row.accepted_at || ledger.get(p_job)?.state !== 'reserved') return Response.json(false);
+      Object.assign(row, {task_cipher:p_cipher, accepted_at:new Date().toISOString()});
+      return Response.json(true);
+    }
     if(url.origin===origin && url.pathname==='/rest/v1/smile_dispatch') {
       if(request.method==='POST'){
         const row=await request.json();
@@ -660,6 +667,27 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
         assertEquals((await tick(jobId)).status,200);
         assertEquals(queue.get(jobId)?.payload,null);
         assertEquals(providerCalls,before+1);
+        if (delivery === 'none') {
+          // Lose the Storage acknowledgement after the provider accepted it.
+          const path='103/smile-pilot/'+jobId+'/manifest.json';
+          const raw=JSON.parse(new TextDecoder().decode(objects.get(path)!));
+          assertEquals(raw.providerId,'aig_fixture');
+          delete raw.providerId;
+          objects.set(path,new TextEncoder().encode(JSON.stringify(raw)));
+          assert(queue.get(jobId)?.task_cipher);
+          assert(!queue.get(jobId)?.task_cipher.includes('aig_fixture'));
+          providerReadFail=true;
+          await tick(jobId);
+          providerReadFail=false;
+          assertEquals(queue.get(jobId)?.issue_stage,'poll');
+          assertEquals(queue.get(jobId)?.issue_code,'provider_unavailable');
+          assertEquals(Number(queue.get(jobId)?.issue_http),503);
+          assertEquals(ledger.get(jobId)?.state,'reserved');
+        } else if (delivery === 'unknown') {
+          assertEquals(queue.get(jobId)?.issue_stage,'submit');
+          assertEquals(queue.get(jobId)?.issue_code,'provider_unavailable');
+          assertEquals(queue.get(jobId)?.task_cipher,undefined);
+        }
         await tick(jobId);
         providerReady=true;
         if(delivery==='deleted'){

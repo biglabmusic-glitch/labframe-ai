@@ -1,4 +1,5 @@
-import { readTextBody } from "./http-body.ts";
+import { readBodyBytes, readTextBody } from "./http-body.ts";
+import { Buffer } from "node:buffer";
 import type { ImageInput } from "./image-contracts.ts";
 
 export type ImageProvider =
@@ -170,7 +171,8 @@ async function providerJson(
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
     const account = [401, 402, 403].includes(response.status);
-    const rejected = response.status >= 400 && response.status < 500;
+    const transientPoll = body === undefined && [408, 425, 429].includes(response.status);
+    const rejected = response.status >= 400 && response.status < 500 && !transientPoll;
     throw new ImageTaskError(
       account
         ? `account_${response.status}`
@@ -178,7 +180,7 @@ async function providerJson(
         ? "provider_rate_limit"
         : `provider_http_${response.status}`,
       rejected,
-      account || response.status === 429,
+      !transientPoll && (account || response.status === 429),
     );
   }
   try {
@@ -221,6 +223,44 @@ function task(route: ImageRoute, data: Record<string, unknown>): ImageTask {
   throw new ImageTaskError("provider_response", false);
 }
 
+// Avoid a second, cross-region fetch by the model provider for normal studio
+// photos. Only fetch our own short-lived signed object, never a user URL.
+// The legacy URL transport remains available before submission for large or
+// unsupported files and transient storage errors. Never retry a media POST.
+async function studioPhoto(value: string, fetcher: typeof fetch): Promise<string> {
+  const origin = Deno.env.get("SUPABASE_URL");
+  if (!origin || !value.startsWith("https://")) return value;
+  let response: Response | undefined;
+  try {
+    const url = new URL(value);
+    if (
+      url.origin !== new URL(origin).origin || url.username || url.password ||
+      !url.searchParams.get("token") ||
+      !/^\/storage\/v1\/object\/sign\/photos\/\d+\/[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)$/i.test(url.pathname)
+    ) return value;
+    response = await fetcher(url.href, {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(6000),
+    });
+    if (response.status !== 200) return value;
+    const bytes = await readBodyBytes(response, 4 * 1024 * 1024, 6000);
+    const mime = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255
+      ? "image/jpeg"
+      : bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71
+      ? "image/png"
+      : String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" &&
+          String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP"
+      ? "image/webp"
+      : null;
+    return mime ? "data:" + mime + ";base64," + Buffer.from(bytes).toString("base64") : value;
+  } catch {
+    return value;
+  } finally {
+    void response?.body?.cancel().catch(() => {});
+  }
+}
+
 export async function submitImageTask(
   route: ImageRoute,
   input: ImageInput,
@@ -230,6 +270,7 @@ export async function submitImageTask(
   const aspect = input.aspectRatio ??
     { "4x5": "4:5", "1x1": "1:1", "9x16": "9:16" }[input.format];
   if (route.provider === "polza") {
+    const photo = await studioPhoto(input.photoUrl, fetcher ?? fetch);
     return task(
       route,
       await providerJson(route, `${base}/media`, {
@@ -239,7 +280,7 @@ export async function submitImageTask(
           prompt: input.prompt,
           aspect_ratio: aspect,
           max_images: 1,
-          images: [input.photoUrl, ...input.referenceImages ?? []].map((
+          images: [photo, ...input.referenceImages ?? []].map((
             data,
           ) => ({
             type: data.startsWith("data:") ? "base64" : "url",

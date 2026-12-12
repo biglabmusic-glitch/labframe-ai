@@ -10,6 +10,7 @@ import {
   type SmileDelivery,
 } from "../_shared/smile-delivery.ts";
 import {
+  safeSmileError,
   SmileError,
   type SmileSettings,
   validateSmileSettings,
@@ -64,10 +65,41 @@ export async function claimSubmission(id: string) {
   if (error) throw new SmileError("storage_error", 503);
   return !!data;
 }
-export async function acknowledged(id: string) {
-  await db.from("smile_dispatch").update({
-    accepted_at: new Date().toISOString(),
-  }).eq("job_id", id);
+export async function acknowledged(id: string, task: string, key: Uint8Array) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(task)) throw new SmileError("provider_response", 502);
+  const encrypted = await encryptSmileBytes(new TextEncoder().encode(task), key, id, "task");
+  const { data, error } = await db.rpc("remember_smile_task", {
+    p_job: id, p_cipher: btoa(String.fromCharCode(...encrypted)),
+  }).abortSignal(AbortSignal.timeout(5000));
+  if (error || data !== true) throw new SmileError("storage_error", 503);
+}
+
+export async function restoreTask(id: string, key: Uint8Array) {
+  const { data, error } = await db.from("smile_dispatch")
+    .select("task_cipher").eq("job_id", id).maybeSingle();
+  if (error) throw new SmileError("storage_error", 503);
+  if (!data?.task_cipher) return null;
+  try {
+    const cipher = Uint8Array.from(atob(data.task_cipher), (c) => c.charCodeAt(0));
+    const task = new TextDecoder().decode(await decryptSmileBytes(cipher, key, id, "task"));
+    if (/^[a-zA-Z0-9_-]{1,128}$/.test(task)) return task;
+  } catch { /* Never accept an unauthenticated provider handle. */ }
+  throw new SmileError("invalid_encryption", 503);
+}
+
+export type IssueStage = "prepare" | "submit" | "ack" | "poll" | "download" | "compose" | "worker";
+export async function rememberIssue(id: string, stage: IssueStage, error: unknown, terminal = false) {
+  // Only dictionary codes and HTTP status. No payload, provider text, task ID or signed URLs.
+  try {
+    const code = safeSmileError(error).code;
+    const status = error instanceof SmileError ? error.providerStatus : undefined;
+    const { error: writeError } = await db.from("smile_dispatch").update({
+      issue_code: code, issue_stage: stage, issue_at: new Date().toISOString(),
+      issue_http: status && status >= 400 && status <= 599 ? status : null,
+      issue_terminal: terminal,
+    }).eq("job_id", id).eq("issue_terminal", false).abortSignal(AbortSignal.timeout(2500));
+    if (writeError) console.warn("smile diagnostic unavailable", stage, code);
+  } catch { console.warn("smile diagnostic unavailable", stage); }
 }
 export async function readWorkerJob(id: string) {
   const { data: bill, error } = await db.from("smile_generation_billing")

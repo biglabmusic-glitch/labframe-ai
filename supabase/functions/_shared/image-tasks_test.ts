@@ -53,6 +53,45 @@ Deno.test("Polza submission is async and both documented URL shapes work", async
     assertEquals(out.status, "done");
   }
 });
+Deno.test("studio passes a bounded private JPEG inline in the sole Polza POST", async () => {
+  const before = Deno.env.get("SUPABASE_URL");
+  Deno.env.set("SUPABASE_URL", "https://lab.example");
+  const url = "https://lab.example/storage/v1/object/sign/photos/7/test.jpg?token=private";
+  try {
+    for (const mode of ["ok", "oversize", "redirect", "foreign"]) {
+      const source = mode === "foreign" ? input.photoUrl : url;
+      let posts = 0, reads = 0;
+      await submitImageTask(polza, { ...input, photoUrl: source }, async (target, init) => {
+        if (init?.method === "GET") {
+          ++reads;
+          assertEquals(String(target), url);
+          assertEquals(init.redirect, "error");
+          assertEquals(init.headers, undefined);
+          if (mode === "oversize") return new Response(null, { headers: { "content-length": "8000000" } });
+          if (mode === "redirect") return new Response(null, { status: 302 });
+          return new Response(new Uint8Array([255,216,255,217]));
+        }
+        ++posts;
+        const image = JSON.parse(String(init?.body)).input.images[0];
+        assertEquals(image, mode === "ok"
+          ? {type:"base64",data:"data:image/jpeg;base64,/9j/2Q=="}
+          : {type:"url",data:source});
+        return response({id:"one",status:"pending"});
+      });
+      assertEquals([reads,posts], [mode === "foreign" ? 0 : 1,1]);
+    }
+  } finally {
+    if (before === undefined) Deno.env.delete("SUPABASE_URL");
+    else Deno.env.set("SUPABASE_URL",before);
+  }
+});
+
+Deno.test("rate limiting while reading a paid task never switches providers", async () => {
+  const error = await assertRejects(() => pollImageTask(polza, "paid",
+    async () => response({}, 429)), ImageTaskError);
+  assertEquals([error.definitive, error.canFallback], [false,false]);
+});
+
 Deno.test("Replicate returns a durable pending task when output is not ready", async () => {
   const out = await submitImageTask(rep, input, async (_url, init) => {
     assertEquals(new Headers(init?.headers).has("Prefer"), false);

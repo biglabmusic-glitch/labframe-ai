@@ -2,6 +2,7 @@
 // Здесь нет клиента БД, переменных окружения, логирования или второго AI-провайдера.
 import { Image } from 'https://deno.land/x/imagescript@1.2.17/mod.ts';
 import { alignSmileContext, inwardMaskDistance } from './smile-quality.ts';
+import { fetchImageFile } from './polza-file.ts';
 
 export const SMILE_TEETH = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26] as const;
 export const SMILE_BOTH_ARCH_TEETH = [
@@ -492,6 +493,7 @@ export interface SmileProviderOptions {
   downloadClient?: () => Deno.HttpClient;
   /** Persist acknowledgement before attempting to fetch a potentially slow result. */
   onAccepted?: (id: string) => Promise<void>;
+  onDownload?: () => void;
 }
 export type SmileProviderTask = { status: 'processing'; id: string } | { status: 'done'; image: Uint8Array; id?: string };
 
@@ -501,18 +503,18 @@ export type SmileProviderTask = { status: 'processing'; id: string } | { status:
 async function downloadSmileImage(url: URL, options: SmileProviderOptions): Promise<Uint8Array> {
   const cdn = url.hostname === 's3.polza.ai';
   for (let attempt = 0; ; attempt++) {
-    const signal = cdn ? AbortSignal.any([options.signal, AbortSignal.timeout(8_000)]) : options.signal;
+    const signal = cdn ? AbortSignal.any([options.signal, AbortSignal.timeout(attempt === 0 ? 12_000 : 25_000)]) : options.signal;
     let client: Deno.HttpClient | undefined;
     let response: Response | undefined;
     try {
       if (cdn) client = options.downloadClient?.() ?? Deno.createHttpClient({ http1: true, http2: false });
-      response = await (options.fetcher ?? fetch)(url.href, { signal, redirect: 'error', ...(client ? { client } : {}) });
+      response = await fetchImageFile(url.href, { signal, redirect: 'error', ...(client ? { client } : {}) }, options.fetcher);
       if (!response.ok) {
         if (cdn && attempt === 0 && (response.status === 429 || response.status >= 500)) {
           await response.body?.cancel().catch(() => {});
           continue;
         }
-        throw new SmileError('provider_unavailable', 503);
+        throw new SmileError('provider_unavailable', 503, response.status);
       }
       try { return await readSmileBytes(response, SMILE_MAX_BYTES, signal); }
       catch (error) {
@@ -544,9 +546,18 @@ async function smileProviderRequest(options: SmileProviderOptions, mediaId?: str
     catch { throw new SmileError(options.signal.aborted ? 'timeout' : 'provider_unavailable', 503); }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      throw new SmileError(response.status >= 400 && response.status < 500 ? 'provider_rejected' : 'provider_unavailable', 503, response.status);
+      // A busy status endpoint does not invalidate an existing paid task.
+      // Keep submission rejection separate so a POST is never repeated.
+      const transientPoll = !!mediaId && [408, 425, 429].includes(response.status);
+      throw new SmileError(!transientPoll && response.status >= 400 && response.status < 500
+        ? 'provider_rejected' : 'provider_unavailable', 503, response.status);
     }
-    const bytes = await readSmileBytes(response, 30 * 1024 * 1024, options.signal);
+    let bytes: Uint8Array;
+    try { bytes = await readSmileBytes(response, 30 * 1024 * 1024, options.signal); }
+    catch (error) {
+      if (error instanceof SmileError) throw error;
+      throw new SmileError(options.signal.aborted ? 'timeout' : 'provider_unavailable', 503);
+    }
     try {
       const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
       if (!record(value)) throw new Error('shape');
@@ -559,7 +570,8 @@ async function smileProviderRequest(options: SmileProviderOptions, mediaId?: str
     if (data.error || ['failed', 'cancelled', 'canceled'].includes(String(data.status))) throw new SmileError('provider_failed', 502);
     const location = smileMediaLocation(data);
     const taskId=typeof data.id==='string' && /^[a-zA-Z0-9_-]{1,128}$/.test(data.id) ? {id:data.id}:{};
-    if (taskId.id) await options.onAccepted?.(taskId.id);
+    if (mediaId && data.id !== undefined && data.id !== mediaId) throw new SmileError('provider_response', 502);
+    if (taskId.id && !mediaId) await options.onAccepted?.(taskId.id);
     if (location) {
       const dataPrefix = location.match(/^data:image\/(png|jpeg|jpg);base64,/);
       if (dataPrefix) {
@@ -574,11 +586,12 @@ async function smileProviderRequest(options: SmileProviderOptions, mediaId?: str
       try { url = new URL(location); } catch { throw new SmileError('provider_response', 502); }
       if (url.protocol !== 'https:' || !(url.hostname === 'polza.ai' || url.hostname.endsWith('.polza.ai')) ||
         url.username || url.password || url.port) throw new SmileError('provider_response', 502);
+      options.onDownload?.();
       return { status: 'done', image: await downloadSmileImage(url, options), ...taskId };
     }
-    if (!['pending', 'processing'].includes(String(data.status)) || typeof data.id !== 'string' ||
-      !/^[a-zA-Z0-9_-]{1,128}$/.test(data.id)) throw new SmileError('provider_response', 502);
-    return { status: 'processing', id: data.id };
+    const id = taskId.id ?? mediaId;
+    if (!['pending', 'starting', 'processing'].includes(String(data.status)) || !id) throw new SmileError('provider_response', 502);
+    return { status: 'processing', id };
 }
 
 export async function createSmileTask(options: SmileProviderOptions & {

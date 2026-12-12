@@ -1,7 +1,7 @@
 // Private, per-owner jobs. Telegram delivery is a separate choice for each new image.
 import { composePortrait, FRAME_LIMIT, inspectPortrait } from '../_shared/smile-portrait.ts';
 import { deliveryChoice } from '../_shared/smile-delivery.ts';
-import { backgroundEnabled, internalRequest, readWorkerJob, restoreSettings, enqueue, claimSubmission, acknowledged, cancelDelivery, notifyOwner } from './worker.ts';
+import { backgroundEnabled, internalRequest, readWorkerJob, restoreSettings, enqueue, claimSubmission, acknowledged, restoreTask, rememberIssue, type IssueStage, cancelDelivery, notifyOwner } from './worker.ts';
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { CURRENT_CONSENT_VERSION } from '../_shared/legal-consent.ts';
 import { smileGiftState } from '../_shared/smile-gift.ts';
@@ -242,35 +242,49 @@ async function failJob(paths: Paths, manifest: SmileManifest, error: unknown) {
 async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSettings, durable = false) {
   const signal = AbortSignal.timeout(SMILE_TIMEOUT_MS);
   let submitted=false;
+  let stage: IssueStage = 'prepare';
   try {
     const loaded = await loadJobInputs(paths, manifest, signal);
     const cropped = await withSmileSignal(smileProviderInputs(loaded.inputs), signal);
     if (durable && !await claimSubmission(manifest.jobId)) return;
     submitted=true;
+    stage = 'submit';
+    const persist = async (id: string) => {
+      stage = 'ack';
+      manifest = { ...manifest, providerId: id, updatedAt: Date.now() };
+      // Two independent writes. Either copy is sufficient for a later GET.
+      // An unavailable queue must not prevent saving a valid manifest.
+      const writes = await Promise.allSettled([
+        saveManifest(paths, manifest),
+        ...(durable ? [acknowledged(manifest.jobId, id, loaded.key)] : []),
+      ]);
+      if (writes.every((entry) => entry.status === 'rejected')) {
+        await saveManifest(paths, manifest);
+      } else if (durable && writes.some((entry) => entry.status === 'rejected')) {
+        await rememberIssue(manifest.jobId, 'ack', new SmileError('storage_error', 503));
+      }
+    };
     const task = manifest.providerName==='fal' ? await createFalSmileTask({photoData:cropped.photo,maskData:cropped.mask,settings,signal,model:manifest.providerModel}) : await createSmileTask({
       photoData: cropped.photo, maskData: cropped.mask, settings,
       apiKey: Deno.env.get('POLZA_API_KEY')!,
       model: manifest.providerModel || Deno.env.get('POLZA_SMILE_MODEL') || Deno.env.get('POLZA_IMAGE_MODEL') || 'google/gemini-3.1-flash-image-preview',
       baseUrl: Deno.env.get('POLZA_MEDIA_BASE_URL') || undefined,
       signal,
-      onAccepted: async (id) => {
-        const accepted = { ...manifest, providerId: id, updatedAt: Date.now() };
-        await saveManifest(paths, accepted);
-        manifest = accepted;
-        if (durable) await acknowledged(manifest.jobId);
-      },
+      onAccepted: persist,
+      onDownload: () => { stage = 'download'; },
     });
-    if(task.id && manifest.providerId !== task.id){
-      const accepted={...manifest,providerId:task.id,updatedAt:Date.now()};
-      await saveManifest(paths,accepted);
-      manifest=accepted;
-      if (durable) await acknowledged(manifest.jobId);
+    if (task.id && manifest.providerId !== task.id) await persist(task.id);
+    if (task.status === 'done') {
+      stage = 'compose';
+      await completeJob(paths, manifest, task.image, signal, loaded);
     }
-    if (task.status === 'done') await completeJob(paths, manifest, task.image, signal, loaded);
   } catch (error) {
     const code = safeSmileError(error).code;
-    if(durable && !submitted && ['storage_error','timeout','missing_upload'].includes(code)) return;
-    if(submitted && ['provider_unavailable','provider_response','timeout','storage_error'].includes(code)){
+    const pending = submitted
+      ? ['provider_unavailable','provider_response','timeout','storage_error'].includes(code)
+      : durable && ['storage_error','timeout','missing_upload'].includes(code);
+    if (durable) await rememberIssue(manifest.jobId, stage, error, !pending);
+    if (pending) {
       // Resume acknowledged tasks by ID; an unacknowledged POST may already be
       // paid as well. Neither download failures nor timeouts can resubmit it.
       console.warn('smile-preview waiting:', manifest.providerId ? 'accepted-task' : 'submission-unconfirmed', code,
@@ -281,22 +295,31 @@ async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSett
   }
 }
 
-async function resumeJob(paths: Paths, manifest: ActiveSmile): Promise<ActiveSmile> {
+async function resumeJob(paths: Paths, manifest: ActiveSmile, worker = false): Promise<ActiveSmile> {
   if (manifest.status !== 'processing' || !manifest.providerId) return manifest;
+  let stage: IssueStage = 'poll';
   try {
-    const signal = AbortSignal.timeout(20_000);
+    // The private worker can finish both CDN attempts plus composition while
+    // an interactive request still respects the shorter response budget.
+    const signal = AbortSignal.timeout(worker ? 70_000 : 20_000);
     const task = manifest.providerName==='fal' ? await pollFalSmileTask(manifest.providerId,signal,manifest.providerModel) : await pollSmileTask({
       id: manifest.providerId, apiKey: Deno.env.get('POLZA_API_KEY')!,
       baseUrl: Deno.env.get('POLZA_MEDIA_BASE_URL') || undefined, signal,
+      onDownload: () => { stage = 'download'; },
     });
     // Pending polls do not mutate storage. The next request reconciles any concurrent
     // completion. Only freshly reconciled terminal jobs can return download links.
     if (task.status !== 'done') return manifest;
+    stage = 'compose';
     await completeJob(paths, manifest, task.image, signal);
   } catch (error) {
     const code = safeSmileError(error).code;
     // Transient polling failures must never lose a paid task or create another one.
-    if (!['provider_unavailable', 'provider_response', 'timeout', 'storage_error'].includes(code)) await failJob(paths, manifest, error);
+    const terminal = !['provider_unavailable', 'provider_response', 'timeout', 'storage_error'].includes(code);
+    if (backgroundEnabled() && manifest.generationCost !== undefined) {
+      await rememberIssue(manifest.jobId, stage, error, terminal);
+    }
+    if (terminal) await failJob(paths, manifest, error);
   }
   return await recover(paths, await loadManifest(paths, manifest.userId, manifest.jobId));
 }
@@ -345,11 +368,13 @@ async function handlePortrait(paths:Paths,current:ActiveSmile,body:Record<string
 
 async function processBackground(req:Request):Promise<Response> {
   if(!internalRequest(req)||!backgroundEnabled())return privateJson({error:'forbidden'},403);
+  let activeId: string | undefined;
   try {
     const {action,jobId}=await readBody(req);
     if(action!=='worker'||typeof jobId!=='string'||!/^([a-f0-9-]){36}$/.test(jobId))return privateJson({error:'bad_job'},400);
     const job=await readWorkerJob(jobId);
     if(!job)return privateJson({state:'absent'});
+    if (job.state === 'reserved') activeId = jobId;
     const paths=smilePaths(job.owner,jobId);
     const {data:bucket,error}=await db.storage.getBucket(BUCKET);
     if(error||!bucket||bucket.public!==false)throw new SmileError('private_storage_required',503);
@@ -357,8 +382,12 @@ async function processBackground(req:Request):Promise<Response> {
       const raw=await loadManifest(paths,job.owner,jobId);
       if(raw.generationCost!==job.cost)throw new SmileError('storage_error',503);
       const active=await recover(paths,raw);
+      if (active.status === 'processing' && !active.providerId && !job.payload) {
+        const task = await restoreTask(jobId, await jobKey(job.owner, jobId));
+        if (task) active.providerId = task;
+      }
       if(active.status==='processing' && active.providerId) {
-        await resumeJob(paths,active);
+        await resumeJob(paths,active,true);
       } else if(active.status==='processing' && job.payload && job.expires>Date.now()+60000) {
         const settings=await restoreSettings(job.payload,await jobKey(job.owner,jobId),jobId);
         await runJob(paths,raw,settings,true);
@@ -382,7 +411,10 @@ async function processBackground(req:Request):Promise<Response> {
       }
     }
     return privateJson({ok:true});
-  } catch (error) {return privateJson({error:safeSmileError(error).code},503);}
+  } catch (error) {
+    if (activeId) await rememberIssue(activeId, 'worker', error);
+    return privateJson({error:safeSmileError(error).code},503);
+  }
 }
 
 Deno.serve(async (req) => {

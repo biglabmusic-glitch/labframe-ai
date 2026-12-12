@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from 'https://deno.land/std@0.224.0/assert/mod.ts';
 import { Image } from 'https://deno.land/x/imagescript@1.2.17/mod.ts';
 import {
-  buildSmilePrompt, compositeSmile, createSmileTask, decodeSmileInputs, pngDimensions, recoverSmileManifest, requestSmileEdit,
+  buildSmilePrompt, compositeSmile, createSmileTask, decodeSmileInputs, pngDimensions, pollSmileTask, recoverSmileManifest, requestSmileEdit,
   safeSmileError, SmileError, smilePaths, smilePilotAllowed, smileProviderInputs, validateSmileSettings,
   SMILE_PREPARED_TTL_MS, SMILE_STALE_MS, type SmileManifest, type SmileSettings,
   SMILE_BOTH_ARCH_TEETH, SMILE_FRONT_TEETH, SMILE_TEETH,
@@ -13,6 +13,26 @@ Deno.test('smile instructions refuse contact details before sending to AI', () =
   }
   const zenithInstruction = 'Для 11 и 21 выровнять контур на 0,5 мм';
   assertEquals(validateSmileSettings({ ...SETTINGS, zenithMode: 'allow', zenithInstruction }).zenithInstruction, zenithInstruction);
+});
+
+Deno.test('Polza polling survives overload and an interrupted body without a second POST', async () => {
+  const options = { id: 'paid', apiKey: 'test', signal: AbortSignal.timeout(3000) };
+  for (const status of [408,425,429,503]) {
+    const error = await assertRejects(() => pollSmileTask({ ...options, fetcher: async (_url, init) => {
+      assertEquals(init?.method ?? 'GET','GET');
+      return new Response(null, {status});
+    }}),SmileError);
+    assertEquals([error.code,error.providerStatus],['provider_unavailable',status]);
+  }
+  const error = await assertRejects(() => pollSmileTask({ ...options, fetcher: async () =>
+    new Response(new ReadableStream({start(controller) {controller.error(new TypeError('interrupted'));}}))
+  }), SmileError);
+  assertEquals(error.code,'provider_unavailable');
+  assertEquals(await pollSmileTask({...options,fetcher:async()=>Response.json({status:'processing'})}),
+    {status:'processing',id:'paid'});
+  await assertRejects(() => pollSmileTask({...options,fetcher:async()=>Response.json({
+    status:'completed', id:'another',data:{url:'data:image/png;base64,AQ=='}
+  })}), SmileError);
 });
 
 const JOB = '12121212-1234-4123-8123-123456789abc';
@@ -379,7 +399,8 @@ Deno.test('smile: Polza CDN retries the same paid image with fresh HTTP/1 client
         }
         assert(accepted);
         assertEquals(String(url), 'https://s3.polza.ai/result.png');
-        assertEquals(init?.headers, undefined); // Never send the API key to the file host.
+        // Only a byte range, never an API key or private storage credentials.
+        assertEquals([...new Headers(init?.headers)], [['range', 'bytes=0-131071']]);
         assertEquals(init?.redirect, 'error');
         assert(Boolean((init as RequestInit & { client?: Deno.HttpClient }).client));
         downloads++;

@@ -1,6 +1,6 @@
 // A per-job key keeps a leaked result key isolated from every other photograph.
 // The master key lives only in Functions Secrets; never include it in responses.
-export type SmileImageKind = 'photo' | 'mask' | 'result' | 'settings' | 'frame';
+export type SmileImageKind = 'photo' | 'mask' | 'result' | 'settings' | 'frame' | 'task';
 const encoder = new TextEncoder();
 
 function fromBase64(value: string): Uint8Array {

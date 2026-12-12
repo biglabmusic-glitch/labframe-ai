@@ -1,6 +1,7 @@
 // Утилиты для работы со Storage: подписанные URL для входного фото,
 // загрузка готовых картинок.
 import { db } from './db.ts';
+import { fetchImageFile } from './polza-file.ts';
 import { env } from './env.ts';
 import { BodyError, readBodyBytes } from './http-body.ts';
 
@@ -48,7 +49,7 @@ export async function fetchBytes(url: string): Promise<Uint8Array> {
       if (location.hostname === 's3.polza.ai') {
         client = Deno.createHttpClient({ http1: true, http2: false });
       }
-      res = await fetch(url, {
+      res = await fetchImageFile(url, {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         redirect: 'error',
         ...(client ? { client } : {}),
