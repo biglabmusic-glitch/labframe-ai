@@ -17,7 +17,9 @@ import { db } from '../_shared/db.ts';
 import { PACKAGES, normalizeGiftCode, type CreditPackage } from '../_shared/packages.ts';
 import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
 import { envAdminIds } from '../_shared/admins.ts';
-import { smileAccess } from '../_shared/smile-release.ts';
+import { smileAccess, smilePublicReleaseEnabled } from '../_shared/smile-release.ts';
+import { smileGiftState } from '../_shared/smile-gift.ts';
+import { replyWithSmileInfo, requestedSmileInfo, SMILE_INFO_BUTTON } from './smile-info.ts';
 import { applyReferral, parseStartParam } from '../_shared/referral.ts';
 import { CALLBACK_PACKAGES, CALLBACK_STOP, communityLinks } from '../_shared/funnel.ts';
 import { supportButton, supportUrl } from '../_shared/support.ts';
@@ -107,6 +109,7 @@ function buyKeyboard(): Markup {
     keyboard: [
       [PAY_BUTTON, GIFT_BUTTON, ...(supportUrl() ? [SUPPORT_BUTTON] : [])],
       PACKAGES.map(packageLabel),
+      ...(smilePublicReleaseEnabled() ? [[SMILE_INFO_BUTTON]] : []),
     ],
   };
 }
@@ -117,6 +120,7 @@ function giftKeyboard(): Markup {
     keyboard: [
       [PAY_BUTTON, GIFT_BUTTON, ...(supportUrl() ? [SUPPORT_BUTTON] : [])],
       PACKAGES.map(giftLabel),
+      ...(smilePublicReleaseEnabled() ? [[SMILE_INFO_BUTTON]] : []),
     ],
   };
 }
@@ -201,6 +205,12 @@ async function onMessage(msg: NonNullable<Update['message']>) {
       'Нажмите кнопку ниже 👇',
       { inline: [[openAppButton('Загрузить работу')]] },
     );
+    return;
+  }
+
+  if (smilePublicReleaseEnabled() && requestedSmileInfo(text, privateChat && chatId === from.id)) {
+    if (await blocked(from, chatId)) return;
+    await replyWithSmileInfo(chatId, await smileGiftState(from.id), Deno.env.get('BOT_TOKEN')?.trim() ?? '');
     return;
   }
 

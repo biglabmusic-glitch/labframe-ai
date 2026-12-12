@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { IconTooth } from './primitives/icons';
-import { pluralGenerations } from '../lib/plans';
+import { BOT_TG, pluralGenerations } from '../lib/plans';
+import { WebApp } from '../telegram/webapp';
 import '../styles/smile-release.css';
 
 const seenInSession = new Set<string>();
@@ -43,6 +44,11 @@ export function SmileReleaseNotice({ accountId, cost, gift, onTry }: {
       {!gift && <span>Баланс общий с фото работ. Загрузка фото и скачивание результата бесплатны.</span>}
     </div>
     <button type="button" className="smile-release-action" onClick={() => { dismiss(); onTry(); }}>{gift ? 'Примерить бесплатно' : 'Примерить улыбку'}</button>
+    {gift && <button type="button" className="smile-release-dismiss" onClick={() => {
+      const link = `https://t.me/${BOT_TG}?start=smile_info`;
+      if (WebApp?.openTelegramLink) WebApp.openTelegramLink(link);
+      else window.location.assign(link);
+    }}>Получить описание примерки в боте</button>}
     <button type="button" className="smile-release-dismiss" onClick={dismiss}>Позже</button>
   </dialog>;
 }
