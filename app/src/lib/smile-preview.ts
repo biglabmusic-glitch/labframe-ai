@@ -231,7 +231,9 @@ export async function downloadSmilePng(blob: Blob, url: string, jobId: string): 
   if (blob.type !== 'image/png' || !url.startsWith('blob:')) throw new SmilePreviewError('download_failed');
   const filename = `smile-preview-${jobId}.png`;
   // Pass the locally composed PNG to the system save sheet during the tap.
-  if (typeof File === 'function' && navigator.canShare && navigator.share) {
+  const mobile = ['ios', 'android', 'android_x'].includes(WebApp?.platform ?? '') ||
+    window.matchMedia('(pointer: coarse)').matches;
+  if (mobile && typeof File === 'function' && navigator.canShare && navigator.share) {
     const file = new File([blob], filename, { type: 'image/png' });
     try {
       if (navigator.canShare({ files: [file] })) {

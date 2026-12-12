@@ -31,7 +31,7 @@ export function ScreenPricing() {
   const canBuy = BOT_TG !== '';
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [paymentOpened, setPaymentOpened] = useState(false);
+  const [paymentBalance, setPaymentBalance] = useState<number | null>(null);
   // Подарок — тот же пакет и та же оплата, разница только в том, кому достанутся
   // генерации: себе на баланс или в код, который человек перешлёт другому.
   const [gift, setGift] = useState(false);
@@ -39,25 +39,37 @@ export function ScreenPricing() {
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'auto' }); }, []);
 
   useEffect(() => {
-    if (!smileCost || !paymentOpened) return;
+    if (!smileCost || paymentBalance === null) return;
     let active = true;
     let latest = 0;
-    const refresh = async () => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    // The checkout can return before the Prodamus notification reaches the server.
+    const refresh = async (remaining: number) => {
+      clearTimeout(retry);
       if (document.hidden) return;
       const request = ++latest;
       const profile = await api.me().catch(() => null);
-      if (active && request === latest && profile?.user?.telegramId === user.telegramId && profile?.user) {
+      if (!active || request !== latest) return;
+      if (profile?.user && profile.user.telegramId === user.telegramId) {
         setUser({ credits: profile.user.credits });
+        if (profile.user.credits > paymentBalance) {
+          setPaymentBalance(null);
+          return;
+        }
       }
+      if (remaining > 0) retry = setTimeout(() => void refresh(remaining - 1), 3000);
     };
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', refresh);
+    const onReturn = () => void refresh(5);
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
+    retry = setTimeout(onReturn, 3000);
     return () => {
       active = false;
-      window.removeEventListener('focus', refresh);
-      document.removeEventListener('visibilitychange', refresh);
+      clearTimeout(retry);
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onReturn);
     };
-  }, [paymentOpened, setUser, smileCost, user.telegramId]);
+  }, [paymentBalance, setUser, smileCost, user.telegramId]);
 
   useBackButton(back);
   useMainButton({
@@ -76,7 +88,7 @@ export function ScreenPricing() {
       if (!canBuy || busy) return;
       setBusy(true);
       setFailed(false);
-      setPaymentOpened(true);
+      setPaymentBalance(gift ? null : user.credits);
       createPaymentLink(sel.id, gift)
         .then(({ url }) => WebApp?.openLink?.(url))
         .catch(() => {

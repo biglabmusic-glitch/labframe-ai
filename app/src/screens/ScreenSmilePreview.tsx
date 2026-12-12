@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { Screen } from '../components/Screen';
 import { SmileCropBoundary } from '../components/SmileCropBoundary';
 import { SmileSelfieCamera } from '../components/SmileSelfieCamera';
@@ -188,14 +188,15 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   } : active && phase === 'done' && resultImage ? {
     text: cropOnlyResult ? 'Скачать фрагмент PNG' : 'Скачать примерку PNG',
     enabled: !downloading && !deleting,
+    progress: downloading,
     onClick: () => void download(),
   } : null);
 
   useEffect(() => {
-    if (!active || !editing) return;
+    if (!active || (!editing && phase !== 'done')) return;
     window.scrollTo({ top: 0, behavior: 'auto' });
     stepHeading.current?.focus({ preventScroll: true });
-  }, [formStep, editing, active]);
+  }, [formStep, editing, phase, active]);
 
   useEffect(() => () => { if (photo) URL.revokeObjectURL(photo.url); }, [photo]);
   useEffect(() => () => { if (cropPreviewUrl) URL.revokeObjectURL(cropPreviewUrl); }, [cropPreviewUrl]);
@@ -278,6 +279,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               setPhoto({ ...local.photo, url: URL.createObjectURL(local.photo.blob) });
             }
             setCropOnlyResult(!local && isSmileCropJob(jobId));
+            setComparison(50);
             setResultImage({ blob: image, url: URL.createObjectURL(image) }); setError(''); setPhase('done'); return;
           }
           if (result.status === 'failed') {
@@ -473,6 +475,16 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
 
   function newPreview() { void removePreview(true); }
 
+  function moveComparison(event: PointerEvent<HTMLDivElement>) {
+    const frame = event.currentTarget;
+    if (!photo || cropOnlyResult || !event.isPrimary) return;
+    if (event.type === 'pointerdown' && event.button === 0) frame.setPointerCapture(event.pointerId);
+    if (!frame.hasPointerCapture(event.pointerId)) return;
+    const bounds = frame.getBoundingClientRect();
+    const percent = Math.round((event.clientX - bounds.left) * 100 / bounds.width);
+    setComparison(Math.max(0, Math.min(100, percent)));
+  }
+
   async function download() {
     if (!resultImage || !jobId || downloading) return;
     setDownloading(true); setError('');
@@ -485,12 +497,12 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
     <div className="smile-page">
       <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{priceLabel || 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
       {allowed && editing && <div className="smile-wizard-step"><StepBadge n={formStep + 1} total={FORM_STEPS.length} /></div>}
-      <header className="smile-hero">
+      {phase !== 'done' && <header className="smile-hero">
         <span className="smile-eyebrow mono">LABFRAME · SMILE STUDIO</span>
         <h1 ref={stepHeading} tabIndex={-1}>{allowed && editing ? FORM_STEPS[formStep].title : <>Примерить <span>улыбку</span></>}</h1>
         <p>{allowed && editing ? FORM_STEPS[formStep].hint : 'Выберите вариант реабилитации, форму и оттенок. Можно загрузить портрет или обрезанную улыбку.'}</p>
-      </header>
-      {(!editing || formStep === FORM_STEPS.length - 1) && <p className="smile-disclaimer"><span aria-hidden="true">i</span>Визуальная примерка. Не клинический план и не гарантия результата лечения.</p>}
+      </header>}
+      {phase !== 'done' && (!editing || formStep === FORM_STEPS.length - 1) && <p className="smile-disclaimer"><span aria-hidden="true">i</span>Визуальная примерка. Не клинический план и не гарантия результата лечения.</p>}
 
       {!balanceLoaded ? <div className="smile-status" role="status">Проверяем доступ…</div> : !allowed ?
         <div className="smile-status"><h2>Закрытый тест</h2><p>{!isSmilePreviewReady() ? 'Для примерки нужно подключение к серверу. Откройте рабочее мини-приложение в Telegram.' : 'Доступ к примерке выдаёт администратор. После приглашения откройте приложение заново.'}</p><button type="button" className="smile-secondary" onClick={() => reset('home')}>На главную</button></div> : <>
@@ -514,17 +526,23 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
         </div></div>}
 
         {phase === 'done' && resultUrl && <section className="smile-section smile-result">
-          <p className="smile-complete mono">✓ 100% · Готово</p>
-          <div className="smile-section-heading"><span className="smile-step">✓</span><h2>{cropOnlyResult ? 'Фрагмент улыбки готов' : 'Примерка готова'}</h2></div>
-          <div className="smile-comparison" style={{ aspectRatio: photo && !cropOnlyResult ? String(photo.width) + ' / ' + photo.height : undefined }}>
-            <img src={resultUrl} alt={cropOnlyResult ? 'Обработанный фрагмент улыбки' : 'Вариант улыбки после визуальной примерки'} className="smile-after-image" />
+          <div className="smile-section-heading">
+            <span className="smile-step" aria-hidden="true">✓</span>
+            <h1 ref={stepHeading} tabIndex={-1}>{cropOnlyResult ? 'Фрагмент улыбки готов' : 'Примерка готова'}</h1>
+          </div>
+          {billing === 'charged' && <p className="smile-billing-receipt">За примерку списано 3 генерации.</p>}
+          <div className="smile-comparison" onPointerDown={moveComparison} onPointerMove={moveComparison}
+            style={{ aspectRatio: photo && !cropOnlyResult ? String(photo.width) + ' / ' + photo.height : undefined }}>
+            <img src={resultUrl} draggable={false} alt={cropOnlyResult ? 'Обработанный фрагмент улыбки' : 'Вариант улыбки после визуальной примерки'} className="smile-after-image" />
             {photo && !cropOnlyResult && <><img src={photo.url} alt="Исходное фото до примерки" className="smile-before-image" style={{ clipPath: 'inset(0 ' + (100 - comparison) + '% 0 0)' }} /><span className="smile-comparison-divider" style={{ left: comparison + '%' }} /><span className="smile-image-label smile-label-before">До</span><span className="smile-image-label smile-label-after">После</span></>}
           </div>
           {photo && !cropOnlyResult && <label className="smile-comparison-control">До <input type="range" min="0" max="100" value={comparison} onChange={(event) => setComparison(Number(event.target.value))} aria-label="Граница сравнения до и после" /> После</label>}
           {cropOnlyResult && <p className="smile-hint">Исходник больше недоступен на этом устройстве, поэтому показан только фрагмент. Полное фото на сервер не отправлялось.</p>}
-          <p className="smile-hint">Перед использованием проверьте форму, цвет и границы зубов.</p>
-          {billing === 'charged' && <p className="smile-billing-receipt">За примерку списано 3 генерации.</p>}
-          <div className="smile-actions"><button type="button" className="smile-primary" onClick={() => void download()} disabled={downloading || deleting}>{downloading ? 'Скачиваем…' : cropOnlyResult ? 'Скачать фрагмент PNG' : 'Скачать PNG'}</button><button type="button" className="smile-secondary" disabled={deleting} onClick={newPreview}>Настроить новую примерку</button><button type="button" className="smile-text-button" disabled={deleting} onClick={() => void removePreview()}>{deleting ? 'Удаляем…' : 'Удалить примерку'}</button></div>
+          <p className="smile-hint">Это визуальная примерка. Проверьте форму, цвет и границы зубов перед показом пациенту. Результат лечения может отличаться.</p>
+          <div className="smile-actions">
+            <button type="button" className="smile-secondary" disabled={deleting || downloading} onClick={newPreview}>Настроить новую примерку</button>
+            <button type="button" className="smile-text-button" disabled={deleting || downloading} onClick={() => void removePreview()}>{deleting ? 'Удаляем…' : 'Удалить примерку'}</button>
+          </div>
           <p className="smile-micro">Удаление очищает файлы LabFrame и локальный исходник этой примерки. Оно не распространяется на фрагмент у внешнего AI.</p>
         </section>}
 
