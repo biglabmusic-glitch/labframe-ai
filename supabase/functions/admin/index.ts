@@ -11,6 +11,7 @@ import { providerFinance, snapshotProviderBalance } from '../_shared/balance.ts'
 import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
 import { STEP_GOALS, STEP_LABELS, type StepId } from '../_shared/funnel.ts';
 import { envAdminIds } from '../_shared/admins.ts';
+import { smileAccess } from '../_shared/smile-release.ts';
 import { createSmileInvite, listSmileInvites, revokeSmileInvite, SmileInviteError } from '../_shared/smile-invites.ts';
 import { resilienceStatus } from '../_shared/resilience-status.ts';
 
@@ -788,7 +789,7 @@ async function handlePaymentLink(body: AdminBody) {
   }
 
   const { data: user } = await db
-    .from('users').select('id, username').eq('id', body.userId).maybeSingle();
+    .from('users').select('id,username,banned,is_admin,smile_tester').eq('id', body.userId).maybeSingle();
   if (!user) return jsonResponse({ error: 'user_not_found' }, { status: 404 });
 
   try {
@@ -796,6 +797,7 @@ async function handlePaymentLink(body: AdminBody) {
       body.userId,
       body.packageId ?? '',
       `@${user.username ?? user.id}`,
+      false, smileAccess(body.userId, envAdminIds(), user).paid,
     );
     return jsonResponse({ ok: true, ...link });
   } catch (e) {

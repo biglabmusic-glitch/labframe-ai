@@ -21,7 +21,7 @@ export interface User {
   /** Остаток генераций. Не сгорает, пополняется покупкой пакета. */
   credits: number;
   isAdmin?: boolean;
-  /** Серверное разрешение на примерку. Цена приходит только после публичного запуска. */
+  /** Сервер возвращает цену, когда этому аккаунту доступна платная примерка. */
   canSmilePreview?: boolean;
   smileGenerationCost?: number;
   smileProvider?: 'polza'|'fal';

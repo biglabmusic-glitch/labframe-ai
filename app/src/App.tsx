@@ -36,8 +36,8 @@ const SmilePreview = lazy(() => import('./screens/ScreenSmilePreview').then((m) 
 
 function SmilePreviewEntry({ active = true }: { active?: boolean } = {}) {
   const { user } = useApp();
-  if (!user.canSmilePreview && !readSmileJobId()) return <ScreenHome />;
-  return <Suspense fallback={<Splash />}><SmilePreview active={active} /></Suspense>;
+  if (!user.canSmilePreview && !readSmileJobId(user.telegramId)) return <ScreenHome />;
+  return <Suspense fallback={<Splash />}><SmilePreview key={user.telegramId} active={active} /></Suspense>;
 }
 
 const REGISTRY: Record<RouteId, () => JSX.Element> = {

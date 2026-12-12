@@ -110,14 +110,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function smilePilotAllowed(
-  userId: number,
-  envAdmins: readonly number[],
-  row: { is_admin?: boolean | null; banned?: boolean | null; smile_tester?: boolean | null } | null,
-): boolean {
-  return Number.isSafeInteger(userId) && userId > 0 && row !== null && row.banned === false &&
-    (envAdmins.includes(userId) || row.is_admin === true || row.smile_tester === true);
-}
+export { smilePilotAllowed } from './smile-release.ts';
 
 export function validateSmileSettings(value: unknown): SmileSettings {
   if (!record(value)) throw new SmileError('bad_settings');

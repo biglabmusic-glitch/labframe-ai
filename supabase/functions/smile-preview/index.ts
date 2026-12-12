@@ -5,10 +5,10 @@ import { db } from '../_shared/db.ts';
 import {createFalSmileTask,pollFalSmileTask,smileProviderConfig} from '../_shared/smile-fal.ts';
 import {boundedInt} from '../_shared/job-input.ts';
 import { deriveSmileKey, decryptSmileBytes, encryptSmileBytes, smileEncryption } from '../_shared/smile-crypto.ts';
-import { SMILE_GENERATION_COST, smilePublicReleaseEnabled } from '../_shared/smile-release.ts';
+import { SMILE_GENERATION_COST, smileAccess } from '../_shared/smile-release.ts';
 import {
   compositeSmile, createSmileTask, decodeSmileInputs, pollSmileTask, readSmileBytes, recoverSmileManifest,
-  safeSmileError, SmileError, smilePaths, smilePilotAllowed, smileProviderInputs,
+  safeSmileError, SmileError, smilePaths, smileProviderInputs,
   SMILE_MAX_BYTES, SMILE_CIPHER_OVERHEAD, SMILE_TIMEOUT_MS, SMILE_PREPARED_TTL_MS,
   validateSmileSettings, withSmileSignal, type SmileManifest, type SmileSettings,
 } from '../_shared/smile-preview.ts';
@@ -295,11 +295,10 @@ Deno.serve(async (req) => {
     const { data: row, error: permissionError } = await io(db.from('users').select('is_admin, banned, smile_tester, consent_at, consent_version').eq('id', userId).maybeSingle());
     if (permissionError) throw new SmileError('auth_unavailable', 503);
     if (row?.banned) throw new SmileError('banned', 403);
-    const paidRelease = smilePublicReleaseEnabled();
-    const pilotAllowed = smilePilotAllowed(userId, envAdminIds(), row);
+    const { paid: paidRelease, allowed } = smileAccess(userId, envAdminIds(), row);
     const body = await readBody(req);
     const existingJobAction = body.action === 'status' || body.action === 'delete';
-    if (!paidRelease && !pilotAllowed && !existingJobAction) throw new SmileError('not_admin', 403);
+    if (!allowed && !existingJobAction) throw new SmileError('not_admin', 403);
     const { data: bucket, error: bucketError } = await io(db.storage.getBucket(BUCKET));
     if (bucketError || !bucket || bucket.public !== false) throw new SmileError('private_storage_required', 503);
 
@@ -332,7 +331,7 @@ Deno.serve(async (req) => {
     let manifest: SmileManifest;
     try { manifest = await loadManifest(paths, userId, body.jobId as string); }
     catch (error) {
-      if (!paidRelease && !pilotAllowed) throw new SmileError('not_admin', 403);
+      if (!allowed) throw new SmileError('not_admin', 403);
       if (body.action === 'delete' && error instanceof SmileError && error.code === 'job_not_found') {
         await removeJob(paths);
         return privateJson({ deleted: true });
@@ -340,7 +339,7 @@ Deno.serve(async (req) => {
       throw error;
     }
     // A rollout pause closes new public jobs. Owners can still recover prior paid results.
-    if (!paidRelease && !pilotAllowed && manifest.generationCost === undefined) throw new SmileError('not_admin', 403);
+    if (!allowed && manifest.generationCost === undefined) throw new SmileError('not_admin', 403);
     if (Date.now() - manifest.createdAt > SMILE_PREPARED_TTL_MS) {
       await settleBilling(manifest, true);
       await removeJob(paths);

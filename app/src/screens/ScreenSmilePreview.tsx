@@ -125,10 +125,11 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   const [cropNote, setCropNote] = useState('');
   const [cropAttempt, setCropAttempt] = useState(0);
   const [consent, setConsent] = useState(false);
-  const [jobId, setJobId] = useState<string | null>(readSmileJobId);
+  const [jobId, setJobId] = useState(() => readSmileJobId(user.telegramId, user.canSmilePreview));
   const [billing, setBilling] = useState<SmileJobStatus['billing']>();
-  const [phase, setPhase] = useState<Phase>(() => readSmileJobId() ? 'processing' : 'editing');
-  const [resultUrl, setResultUrl] = useState('');
+  const [phase, setPhase] = useState<Phase>(() => jobId ? 'processing' : 'editing');
+  const [resultImage, setResultImage] = useState<{ blob: Blob; url: string } | null>(null);
+  const resultUrl = resultImage?.url ?? '';
   const [cropOnlyResult, setCropOnlyResult] = useState(false);
   const [localSourceSaved, setLocalSourceSaved] = useState(true);
   const [error, setError] = useState('');
@@ -184,6 +185,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
         setFormStep(Math.min(FORM_STEPS.length - 1, formStep + 1));
       }
     },
+  } : active && phase === 'done' && resultImage ? {
+    text: cropOnlyResult ? 'Скачать фрагмент PNG' : 'Скачать примерку PNG',
+    enabled: !downloading && !deleting,
+    onClick: () => void download(),
   } : null);
 
   useEffect(() => {
@@ -273,7 +278,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               setPhoto({ ...local.photo, url: URL.createObjectURL(local.photo.blob) });
             }
             setCropOnlyResult(!local && isSmileCropJob(jobId));
-            setResultUrl(URL.createObjectURL(image)); setError(''); setPhase('done'); return;
+            setResultImage({ blob: image, url: URL.createObjectURL(image) }); setError(''); setPhase('done'); return;
           }
           if (result.status === 'failed') {
             setError(smileErrorMessage(new SmilePreviewError(result.error ?? 'generation_failed')));
@@ -325,11 +330,11 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       }, reflectHorizontally);
       if (revision !== normalizingRevision.current) return;
       setPhoto({ ...normalized, url: URL.createObjectURL(normalized.blob) });
-      setCrop(null); setConsent(false); setResultUrl(''); setCropOnlyResult(false);
+      setCrop(null); setConsent(false); setResultImage(null); setCropOnlyResult(false);
       setPhotoKind('portrait'); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null);
       setCropPreviewUrl(''); setCropState('loading');
       setLocalSourceSaved(true); activeSource.current = null;
-      rememberSmileJobId(null); setJobId(null); setPhase('editing');
+      rememberSmileJobId(user.telegramId, null); setJobId(null); setPhase('editing');
       setFormStep(0);
     } catch (err) {
       if (revision === normalizingRevision.current) setError(smileErrorMessage(err));
@@ -398,7 +403,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       preparedId = prepared.jobId;
       activeSource.current = { jobId: preparedId, ...source };
       markSmileCropJob(preparedId);
-      rememberSmileJobId(preparedId); setJobId(preparedId);
+      rememberSmileJobId(user.telegramId, preparedId); setJobId(preparedId);
       setLocalSourceSaved(await saveSmileLocalSource(preparedId, source));
       controller.signal.throwIfAborted();
       setUploadProgress(15);
@@ -426,7 +431,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
           await deleteSmileJob(preparedId, controller.signal).catch(() => {});
           await deleteSmileLocalSource(preparedId).catch(() => {});
           if (controller.signal.aborted) return;
-          rememberSmileJobId(null); setJobId(null); activeSource.current = null;
+          rememberSmileJobId(user.telegramId, null); setJobId(null); activeSource.current = null;
           setConsent(false); setPhase('editing');
           controller.abort();
           return;
@@ -452,10 +457,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
         await deleteSmileLocalSource(jobId);
       }
       if (controller.signal.aborted) return;
-      rememberSmileJobId(null); setJobId(null); setPhase('editing');
+      rememberSmileJobId(user.telegramId, null); setJobId(null); setPhase('editing');
       setBilling(undefined);
       setFormStep(0);
-      activeSource.current = null; setResultUrl(''); setConsent(false); setCropOnlyResult(false);
+      activeSource.current = null; setResultImage(null); setConsent(false); setCropOnlyResult(false);
       advanceAfterCrop.current = false;
       setPhotoKind('portrait'); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle');
       if (!keepPhoto) { setPhoto(null); setCrop(null); setCropPreviewUrl(''); setCropState('idle'); }
@@ -469,9 +474,9 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   function newPreview() { void removePreview(true); }
 
   async function download() {
-    if (!resultUrl || !jobId || downloading) return;
+    if (!resultImage || !jobId || downloading) return;
     setDownloading(true); setError('');
-    try { await downloadSmilePng(resultUrl, jobId); }
+    try { await downloadSmilePng(resultImage.blob, resultImage.url, jobId); }
     catch (err) { setError(smileErrorMessage(err)); }
     finally { setDownloading(false); }
   }
@@ -596,7 +601,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               {priceLabel ? <div className="smile-checkout">
                 <div><span>Стоимость примерки</span><strong>{priceLabel}</strong></div>
                 <div><span>На балансе</span><strong>{user.credits} {pluralGenerations(user.credits)}</strong></div>
-                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : 'Если примерка завершится технической ошибкой, генерации вернутся на баланс.'}</p>
+                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : `Загрузка фото бесплатна. При запуске зарезервируем ${priceLabel}. Если обработка не удастся, вернём их на баланс.`}</p>
               </div> : <p className="smile-cost-note">В закрытом тесте примерки не списываются с вашего баланса генераций.</p>}
               {cropState !== 'ready' && <p className="smile-micro" role="status">Вернитесь на шаг «Фото улыбки» и подготовьте область рта.</p>}
               {cropState === 'ready' && !consent && <p className="smile-micro">Для запуска отметьте согласие на обработку фото.</p>}

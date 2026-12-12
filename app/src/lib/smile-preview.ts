@@ -227,11 +227,25 @@ export async function normalizeSmilePhoto(file: Blob, onProgress?: (value: numbe
   }
 }
 
-export async function downloadSmilePng(url: string, jobId: string): Promise<void> {
-  if (!url.startsWith('blob:')) throw new SmilePreviewError('download_failed');
+export async function downloadSmilePng(blob: Blob, url: string, jobId: string): Promise<void> {
+  if (blob.type !== 'image/png' || !url.startsWith('blob:')) throw new SmilePreviewError('download_failed');
+  const filename = `smile-preview-${jobId}.png`;
+  // Pass the locally composed PNG to the system save sheet during the tap.
+  if (typeof File === 'function' && navigator.canShare && navigator.share) {
+    const file = new File([blob], filename, { type: 'image/png' });
+    try {
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file] });
+        return;
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      // Some embedded browsers disallow the share sheet. Try a local download.
+    }
+  }
   const link = document.createElement('a');
   link.href = url;
-  link.download = `smile-preview-${jobId}.png`;
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();

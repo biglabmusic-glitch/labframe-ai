@@ -12,6 +12,8 @@
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { db } from '../_shared/db.ts';
 import { PACKAGES } from '../_shared/packages.ts';
+import { envAdminIds } from '../_shared/admins.ts';
+import { smileAccess } from '../_shared/smile-release.ts';
 import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
 
 interface Body {
@@ -50,7 +52,7 @@ Deno.serve(async (req) => {
   // Забаненному ссылку не выдаём: иначе он оплатит, вебхук честно начислит
   // кредиты, а тратить их он не сможет — и придётся возвращать деньги.
   const { data: userRow } = await db
-    .from('users').select('banned').eq('id', tg.id).maybeSingle();
+    .from('users').select('banned,is_admin,smile_tester').eq('id', tg.id).maybeSingle();
   if (userRow?.banned) return jsonResponse({ error: 'banned' }, { status: 403 });
 
   let body: Body;
@@ -61,7 +63,8 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const link = buildPaymentLink(tg.id, body.packageId ?? '', `@${tg.username ?? tg.id}`, body.gift === true);
+    const link = buildPaymentLink(tg.id, body.packageId ?? '', `@${tg.username ?? tg.id}`, body.gift === true,
+      smileAccess(tg.id, envAdminIds(), userRow).paid);
     console.log(`ссылка на оплату: юзер ${tg.id}, ${link.orderId}, ${link.priceRub}₽${body.gift ? ', подарок' : ''}`);
     return jsonResponse({ ok: true, ...link });
   } catch (e) {

@@ -36,7 +36,7 @@ export function ScreenHome() {
   useMainButton(null);
 
   const go = (r: RouteId) => () => push(r);
-  const canOpenSmile = user.canSmilePreview || Boolean(readSmileJobId());
+  const canOpenSmile = user.canSmilePreview || Boolean(readSmileJobId(user.telegramId));
   const smileCost = user.smileGenerationCost;
 
   // Тап по работе в ленте → открыть её результат.

@@ -7,7 +7,8 @@ import { db } from '../_shared/db.ts';
 import { signUrl } from '../_shared/storage.ts';
 import { ensureRefCode, referralStats } from '../_shared/referral.ts';
 import { redeemSmileInvite } from '../_shared/smile-invites.ts';
-import { SMILE_GENERATION_COST, smilePublicReleaseEnabled } from '../_shared/smile-release.ts';
+import { SMILE_GENERATION_COST, smileAccess } from '../_shared/smile-release.ts';
+import { envAdminIds } from '../_shared/admins.ts';
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return corsPreflight();
@@ -43,8 +44,7 @@ Deno.serve(async (req) => {
   // ADMIN_IDS — «супер-админ bootstrap»: такие id всегда админы. Синхронизируем
   // флаг в БД, чтобы админы реально отражались в Supabase (а не только в env).
   // Никогда не сбрасываем is_admin в false отсюда — снятие только через /admin.
-  const adminIds = (Deno.env.get('ADMIN_IDS') ?? '')
-    .split(',').map((s) => Number(s.trim())).filter(Boolean);
+  const adminIds = envAdminIds();
   const envIsAdmin = adminIds.includes(tg.id);
 
   // Эти запросы друг от друга не зависят — отправляем разом. По очереди это
@@ -96,7 +96,7 @@ Deno.serve(async (req) => {
   // isAdmin = флаг из БД (назначаемые админы) ИЛИ env ADMIN_IDS (bootstrap).
   // Фронт показывает админ-плашку по этому флагу.
   const isAdmin = Boolean(user?.is_admin) || envIsAdmin;
-  const paidSmile = !user?.banned && smilePublicReleaseEnabled();
+  const smile = smileAccess(tg.id, adminIds, user);
 
   return jsonResponse({
     user: user ? {
@@ -107,8 +107,8 @@ Deno.serve(async (req) => {
       photoUrl:   user.photo_url ?? undefined,
       credits:    user.credits ?? 0,
       isAdmin,
-      canSmilePreview: !user.banned && (paidSmile || isAdmin || user.smile_tester === true),
-      ...(paidSmile ? { smileGenerationCost: SMILE_GENERATION_COST } : {}),
+      canSmilePreview: smile.allowed,
+      ...(smile.paid ? { smileGenerationCost: SMILE_GENERATION_COST } : {}),
       smileProvider: Deno.env.get('SMILE_PROVIDER')==='fal'?'fal':'polza',
       smileInviteStatus,
       // Согласие на обработку персональных данных: фронт по нему решает,

@@ -16,6 +16,8 @@
 import { db } from '../_shared/db.ts';
 import { PACKAGES, normalizeGiftCode, type CreditPackage } from '../_shared/packages.ts';
 import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
+import { envAdminIds } from '../_shared/admins.ts';
+import { smileAccess } from '../_shared/smile-release.ts';
 import { applyReferral, parseStartParam } from '../_shared/referral.ts';
 import { CALLBACK_PACKAGES, CALLBACK_STOP, communityLinks } from '../_shared/funnel.ts';
 import { supportButton, supportUrl } from '../_shared/support.ts';
@@ -435,7 +437,9 @@ function referralReply(res: { ok: boolean; already?: boolean; reason?: string })
 /** Собирает ссылку и отправляет её кнопкой «Оплатить». */
 async function sendPaymentLink(from: TgFrom, chatId: number, packageId: string, gift = false) {
   try {
-    const link = buildPaymentLink(from.id, packageId, `@${from.username ?? from.id}`, gift);
+    const { data: buyer } = await db.from('users').select('banned,is_admin,smile_tester').eq('id', from.id).maybeSingle();
+    const link = buildPaymentLink(from.id, packageId, `@${from.username ?? from.id}`, gift,
+      smileAccess(from.id, envAdminIds(), buyer).paid);
     console.log(`ссылка через бота: юзер ${from.id}, ${link.orderId}, ${link.priceRub}₽${gift ? ', подарок' : ''}`);
 
     await sendMessage(

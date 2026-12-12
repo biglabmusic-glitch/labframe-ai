@@ -38,7 +38,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
     SUPABASE_URL: origin, SUPABASE_ANON_KEY: 'fixture-anon', SUPABASE_SERVICE_ROLE_KEY: 'fixture-service',
     REPLICATE_API_TOKEN: 'fixture-replicate', POLZA_API_KEY: 'fixture-polza', BOT_TOKEN: fixtureToken,
     ADMIN_IDS: '101', SMILE_ENCRYPTION_KEY: btoa('m'.repeat(32)), POLZA_MEDIA_BASE_URL: 'https://polza.ai/api/v1',
-    SMILE_PUBLIC_RELEASE: '0',
+    SMILE_PUBLIC_RELEASE: '0', SMILE_PILOT_BILLING: '0',
   };
   const previous = new Map(Object.keys(environment).map((name) => [name, Deno.env.get(name)]));
   for (const [name, value] of Object.entries(environment)) Deno.env.set(name, value);
@@ -467,6 +467,22 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
           await staleStatus;
         }
       }
+    });
+    await test.step('closed paid pilot requires a price confirmation for admins and invitees and denies other accounts', async () => {
+      Deno.env.set('SMILE_PILOT_BILLING', '1');
+      try {
+        for (const id of [101, 102]) {
+          assertEquals((await call(id, { action: 'prepare', consent: true })).status, 409);
+          const prepared = await call(id, { action: 'prepare', consent: true, confirmedCost: 3 });
+          assertEquals(prepared.status, 200);
+          const job = await prepared.json();
+          assertEquals(job.generationCost, 3);
+          assertEquals((await call(id, { action: 'delete', jobId: job.jobId })).status, 200);
+        }
+        for (const id of [103, 104, 105]) {
+          assertEquals((await call(id, { action: 'prepare', consent: true, confirmedCost: 3 })).status, 403);
+        }
+      } finally { Deno.env.set('SMILE_PILOT_BILLING', '0'); }
     });
     await test.step('paid release requires a quote, reserves once, refunds failures and respects a paused release', async () => {
       Deno.env.set('SMILE_PUBLIC_RELEASE', '1');

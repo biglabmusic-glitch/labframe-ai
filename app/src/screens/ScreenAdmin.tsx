@@ -174,7 +174,8 @@ function SmileInvitesTab() {
 
   function shareInvite() {
     if (!created) return;
-    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(created.url)}&text=${encodeURIComponent('Приглашаю в бесплатный закрытый тест «Примерить улыбку» в LabFrame. Откройте ссылку в Telegram — доступ появится автоматически. Будем рады вашей обратной связи. Ссылка для одного участника.')}`;
+    const invitation = 'Приглашаю в закрытый тест примерки улыбки в LabFrame. Откройте одноразовую ссылку в Telegram. Стоимость одной примерки указана перед запуском.';
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(created.url)}&text=${encodeURIComponent(invitation)}`;
     if (WebApp?.openTelegramLink) WebApp.openTelegramLink(shareUrl);
     else window.open(shareUrl, '_blank', 'noopener,noreferrer');
   }
