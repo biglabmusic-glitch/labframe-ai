@@ -14,10 +14,12 @@ import {
 } from '../lib/smile-local-source';
 import { useApp } from '../state/AppContext';
 import { useRouter } from '../router/Router';
+import { getStartParam, WebApp } from '../telegram/webapp';
+import { smileResultId } from '../lib/smile-job-id';
 import { useBackButton } from '../telegram/useBackButton';
 import { useMainButton } from '../telegram/useMainButton';
 import {
-  UPPER_TEETH, SMILE_SHADES, deleteSmileJob, downloadSmilePng, generateSmilePreview, getSmileJobStatus, loadSmileResultBlob,
+  UPPER_TEETH, SMILE_SHADES, deleteSmileJob, downloadSmilePng, generateSmilePreview, getSmileJobStatus, latestSmileJob, loadSmileResultBlob,
   isSmilePreviewReady, normalizeSmilePhoto, prepareSmileJob, readSmileJobId,
   rememberSmileJobId, smileErrorMessage, SmilePreviewError, uploadSmilePng,
   type NormalizedSmilePhoto, type SmileJobStatus, type SmileSettings, type SmileShade, type SmileShape, type SmileRehabilitationMode,
@@ -126,7 +128,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   const [cropNote, setCropNote] = useState('');
   const [cropAttempt, setCropAttempt] = useState(0);
   const [consent, setConsent] = useState(false);
-  const [jobId, setJobId] = useState(() => readSmileJobId(user.telegramId, user.canSmilePreview));
+  const [sendPhoto, setSendPhoto] = useState(false);
+  const [background, setBackground] = useState(false);
+  const [jobId, setJobId] = useState(() => smileResultId(getStartParam()) ?? readSmileJobId(user.telegramId, user.canSmilePreview));
+  const [recent, setRecent] = useState<{id:string; processing:boolean} | null>(null);
   const [billing, setBilling] = useState<SmileJobStatus['billing']>();
   const [phase, setPhase] = useState<Phase>(() => jobId ? 'processing' : 'editing');
   const [resultImage, setResultImage] = useState<{ blob: Blob; url: string } | null>(null);
@@ -161,11 +166,17 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   }
   const canContinue = !contactInInstruction && !cameraOpen && !normalizing && !deleting && (formStep === 0 ? Boolean(photo && cropState !== 'loading' && ((crop && cropState === 'ready') || validDraft)) :
     formStep === 1 ? zenithMode === 'preserve' || Boolean(zenithInstruction.trim()) : true);
+  useEffect(() => {
+    if (phase !== 'uploading' || !WebApp?.isVersionAtLeast?.('6.2')) return;
+    WebApp.enableClosingConfirmation?.();
+    return () => { WebApp.disableClosingConfirmation?.(); };
+  }, [phase]);
   const goBack = useCallback(() => {
+    if (phase === 'uploading') { setError('Дождитесь окончания загрузки, затем можно закрыть приложение.'); return; }
     if (cameraOpen) setCameraOpen(false);
     else if (editing && formStep > 0) setFormStep((step) => step - 1);
     else leaveStudio();
-  }, [cameraOpen, editing, formStep, leaveStudio]);
+  }, [cameraOpen, editing, formStep, leaveStudio, phase]);
   useBackButton(active ? goBack : null);
   useMainButton(active && balanceLoaded && allowed && editing && !cameraOpen ? {
     text: formStep === FORM_STEPS.length - 1
@@ -222,6 +233,16 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   useEffect(() => () => { if (cropPreviewUrl) URL.revokeObjectURL(cropPreviewUrl); }, [cropPreviewUrl]);
   useEffect(() => () => { if (resultUrl) URL.revokeObjectURL(resultUrl); }, [resultUrl]);
   useEffect(() => () => { normalizingRevision.current++; submitController.current?.abort(); }, []);
+
+  useEffect(() => {
+    if (!active || !editing || !user.canSmilePreview || jobId || photo || !user.telegramId) return;
+    const controller = new AbortController();
+    setRecent(null);
+    void latestSmileJob(controller.signal).then(result => {
+      if (!controller.signal.aborted && result.jobId) setRecent({id:result.jobId, processing:result.status === 'processing'});
+    }).catch(() => { /* Opening a new job never depends on history being available. */ });
+    return () => controller.abort();
+  }, [active, editing, user.canSmilePreview, user.telegramId, jobId, photo]);
 
   const syncBilling = useCallback((result: SmileJobStatus) => {
     if (result.billing) {
@@ -306,7 +327,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               activeSource.current = { jobId, photo: local.photo, crop: local.crop };
               setPhoto({ ...local.photo, url: URL.createObjectURL(local.photo.blob) });
             }
-            setCropOnlyResult(!local && isSmileCropJob(jobId));
+            setCropOnlyResult(!local && (isSmileCropJob(jobId) || result.generationCost !== undefined || smileResultId(getStartParam()) === jobId));
             setComparison(50);
             setResultImage({ blob: image, url: URL.createObjectURL(image) }); setError(''); setPhase('done'); return;
           }
@@ -362,7 +383,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       }, reflectHorizontally);
       if (revision !== normalizingRevision.current) return;
       setPhoto({ ...normalized, url: URL.createObjectURL(normalized.blob) });
-      setCrop(null); setConsent(false); setResultImage(null); setCropOnlyResult(false);
+      setCrop(null); setConsent(false); setSendPhoto(false); setResultImage(null); setCropOnlyResult(false);
       setPhotoKind('portrait'); setManualBoundary(null); setBoundaryDraft(null); setBoundaryView(null);
       setCropPreviewUrl(''); setCropState('loading');
       setLocalSourceSaved(true); activeSource.current = null;
@@ -424,6 +445,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
     let preparedId: string | null = null;
     try {
       const prepared = await prepareSmileJob(controller.signal, user.smileProvider ?? 'polza', smileCost);
+      if (sendPhoto && !prepared.background) {
+        await deleteSmileJob(prepared.jobId, controller.signal).catch(() => {});
+        throw new SmilePreviewError('smile_update_required');
+      }
       if (prepared.generationCost !== smileCost) {
         await deleteSmileJob(prepared.jobId, controller.signal).catch(() => {});
         throw new SmilePreviewError('smile_price_changed');
@@ -450,9 +475,11 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
         uploadSmilePng(prepared.photo.uploadUrl, crop.photo, prepared.encryption, preparedId, 'photo', controller.signal, (fraction) => reportUpload('photo', fraction)),
         uploadSmilePng(prepared.mask.uploadUrl, crop.mask, prepared.encryption, preparedId, 'mask', controller.signal, (fraction) => reportUpload('mask', fraction)),
       ]);
-      const result = await generateSmilePreview(preparedId, settings, controller.signal, smileCost);
+      const delivery = prepared.background ? (sendPhoto ? 'photo-v1' : 'link-v1') : undefined;
+      const result = await generateSmilePreview(preparedId, settings, controller.signal, smileCost, delivery);
       if (!controller.signal.aborted) {
         syncBilling(result);
+        setError(''); setBackground(Boolean(delivery));
         setPhase('processing');
       }
     } catch (err) {
@@ -489,7 +516,8 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
         await deleteSmileLocalSource(jobId);
       }
       if (controller.signal.aborted) return;
-      rememberSmileJobId(user.telegramId, null); setJobId(null); setPhase('editing');
+      rememberSmileJobId(user.telegramId, null, jobId ?? undefined); setJobId(null); setPhase('editing');
+      setSendPhoto(false); setBackground(false);
       setBilling(undefined); setReceiptCost(undefined);
       setFormStep(0);
       activeSource.current = null; setResultImage(null); setConsent(false); setCropOnlyResult(false);
@@ -545,7 +573,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             label={phase === 'uploading' ? 'Загрузка' : finishing ? 'Сохранение' : processingStage === 'submitting' ? 'Запуск AI' : 'Обработка AI'} stages={PROGRESS_STAGES}
             activeStage={phase === 'uploading' ? 0 : finishing ? 2 : 1} />
           <h2>{phase === 'uploading' ? 'Загружаем фрагмент улыбки' : finishing ? 'Сохраняем готовую улыбку' : processingStage === 'submitting' ? 'Передаём запрос в AI' : 'Создаём вариант улыбки'}</h2>
-          <p>{phase === 'uploading' ? 'Шифруем и загружаем только область рта. Полное фото остаётся на устройстве.' : finishing ? 'Получаем результат и вклеиваем его в исходное фото на этом устройстве.' : 'На создание улыбки может уйти больше минуты. Проверяем готовность автоматически.'}</p>
+          <p>{phase === 'uploading' ? 'Не закрывайте приложение до конца загрузки. Передаём только область рта.' : finishing ? 'Получаем результат и вклеиваем его в исходное фото на этом устройстве.' : background ? (sendPhoto ? 'Можно закрыть приложение. Когда всё будет готово, бот пришлёт фото улыбки и ссылку на результат.' : 'Можно закрыть приложение. Когда всё будет готово, бот пришлёт ссылку на результат.') : 'Проверяем готовность примерки. Повторно запускать её не нужно.'}</p>
           <p className="smile-hint">Прошло {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} · {phase === 'processing' ? 'Повторно запускать не нужно' : 'Готовим файлы'}</p>
         </div>}
 
@@ -573,7 +601,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             <button type="button" className="smile-secondary" disabled={deleting || downloading} onClick={newPreview}>Настроить новую примерку</button>
             <button type="button" className="smile-text-button" disabled={deleting || downloading} onClick={() => void removePreview()}>{deleting ? 'Удаляем…' : 'Удалить примерку'}</button>
           </div>
-          <p className="smile-micro">Удаление очищает файлы LabFrame и локальный исходник этой примерки. Оно не распространяется на фрагмент у внешнего AI.</p>
+          <p className="smile-micro">Удаление очищает файлы LabFrame и локальный исходник этой примерки. Копии у внешнего AI и в чате Telegram удаляются отдельно.</p>
         </section>}
 
         {editing && <>
@@ -582,6 +610,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             <p>Для примерки нужно {priceLabel}. На балансе {user.credits} {pluralGenerations(user.credits)}.</p>
             <button type="button" className="smile-secondary" onClick={() => push('pricing')}>Пополнить баланс</button>
           </div>}
+          {recent && !photo && !cameraOpen && !normalizing && <button type="button" className="smile-secondary" onClick={() => {
+            rememberSmileJobId(user.telegramId, recent.id);
+            setError(''); setJobId(recent.id); setPhase('processing'); setRecent(null);
+          }}>{recent.processing ? 'Вернуться к текущей примерке' : 'Открыть последнюю примерку'}</button>}
           <FormSection step="01" title="Начнём с фотографии">
             {cameraOpen ? <SmileSelfieCamera onCapture={(file) => void pickPhoto(file)} onClose={() => setCameraOpen(false)} /> : <>
             <input ref={fileInput} className="smile-file-input" type="file" accept="image/*" onChange={(event) => { void pickPhoto(event.target.files?.[0]); event.target.value = ''; }} disabled={normalizing} aria-label="Выбрать фотографию пациента" />
@@ -647,6 +679,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               <details className="smile-details smile-privacy"><summary>На сервер — только область рта</summary><p>Для возврата к задаче исходник сохраняется только в браузере этого устройства. Он доступен для вклейки 24 часа; после этого очищается при следующем обращении к примерке. Удаление примерки очищает его сразу.</p><p>Фрагмент и результат хранятся в LabFrame зашифрованными. Внешний AI видит фрагмент; он может оставаться узнаваемым. {user.smileProvider === 'fal' ? 'Обработка — fal.ai.' : 'Обработка — Polza.ai.'} У внешнего сервиса свои условия хранения и удаления.</p></details>
               <button type="button" className="labframe-terms-link" onClick={() => push('terms')}>Правила примерки и списания</button>
               <label className="smile-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>У меня есть право использовать фото и передать этот фрагмент внешнему AI за рубежом. Для чужого фото я получил письменное согласие человека. В кадре и описании нет имён, контактов и медицинских записей.</span></label>
+              {user.smileGenerationCost !== undefined && <>
+                <label className="smile-consent"><input type="checkbox" checked={sendPhoto} onChange={event => setSendPhoto(event.target.checked)} /><span><strong>Прислать фото улыбки в Telegram</strong><br />Разрешаю отправить обработанный фрагмент в мой личный чат с ботом. Для фото пациента у меня есть письменное согласие на передачу в Telegram.</span></label>
+                <p className="smile-micro">{sendPhoto ? 'Копия останется в Telegram после удаления из LabFrame. Удалить её можно в чате.' : 'Без этой отметки бот пришлёт только ссылку. Полный портрет останется на этом устройстве.'}</p>
+              </>}
               {priceLabel ? <div className="smile-checkout">
                 <div><span>1 примерка улыбки</span><strong>= {priceLabel}</strong></div>
                 <div><span>На балансе</span><strong>{user.credits} {pluralGenerations(user.credits)}</strong></div>

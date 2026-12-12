@@ -35,6 +35,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   const originalFetch = globalThis.fetch;
   const originalServe = Deno.serve;
   const environment = {
+    INTERNAL_SECRET:'fixture-internal', SMILE_BACKGROUND:'0',
     SUPABASE_URL: origin, SUPABASE_ANON_KEY: 'fixture-anon', SUPABASE_SERVICE_ROLE_KEY: 'fixture-service',
     REPLICATE_API_TOKEN: 'fixture-replicate', POLZA_API_KEY: 'fixture-polza', BOT_TOKEN: fixtureToken,
     ADMIN_IDS: '101', SMILE_ENCRYPTION_KEY: btoa('m'.repeat(32)), POLZA_MEDIA_BASE_URL: 'https://polza.ai/api/v1',
@@ -43,6 +44,8 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   const previous = new Map(Object.keys(environment).map((name) => [name, Deno.env.get(name)]));
   for (const [name, value] of Object.entries(environment)) Deno.env.set(name, value);
   const objects = new Map<string, Uint8Array>();
+  const queue=new Map<string,Record<string,string>>();
+  const outgoing:{to:number;photo:boolean;spoiler:boolean;markup:string}[]=[];
   const ledger = new Map<string, { user: number; price: number; state: 'reserved' | 'charged' | 'refunded' }>();
   const balances = new Map<number, number>();
   let handler: ((request: Request) => Promise<Response>) | undefined;
@@ -68,10 +71,47 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
     if (url.origin === origin && url.pathname === '/rest/v1/users') {
       if (permissionsFail) return Response.json({ message: 'fixture database unavailable' }, { status: 503 });
       const id = Number(url.searchParams.get('id')?.replace('eq.', ''));
-      return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,consent_at:new Date().toISOString(),consent_version:id === 106 ? 2 : 3 }]);
+      return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,bot_blocked_at:null,consent_at:new Date().toISOString(),consent_version:id === 106 ? 2 : 3 }]);
+    }
+    if(url.origin===origin && url.pathname==='/rest/v1/smile_dispatch') {
+      if(request.method==='POST'){
+        const row=await request.json();
+        if(queue.has(row.job_id))return new Response(null,{status:409});
+        queue.set(row.job_id,{...row,queued_at:new Date().toISOString(),receipt:'pending'});
+        return new Response(null,{status:201});
+      }
+      const id=url.searchParams.get('job_id')?.slice(3)??'';
+      const row=queue.get(id);
+      if(!row)return Response.json([]);
+      if(request.method==='PATCH'){
+        const patch=await request.json();
+        if(url.searchParams.has('submitted_at')&&row.submitted_at||url.searchParams.has('payload')&&!row.payload||
+          ['receipt','delivery'].some(k=>url.searchParams.has(k)&&url.searchParams.get(k)!=='eq.'+row[k])) {
+          return new Response(JSON.stringify({details:'The result contains 0 rows'}),{status:406,headers:{'Content-Type':'application/json'}});
+        }
+        Object.assign(row,patch);
+        if(!url.searchParams.has('select'))return new Response(null,{status:204});
+        return Response.json(row);
+      }
+      return Response.json([row]);
+    }
+    if(url.hostname==='api.telegram.org'){
+      const form=await request.formData();
+      const to=Number(form.get('chat_id'));
+      const photo=form.get('photo') instanceof Blob;
+      outgoing.push({to,photo,spoiler:form.get('has_spoiler')==='true',markup:String(form.get('reply_markup'))});
+      return Response.json({ok:true,result:{message_id:25,chat:{type:'private',id:to},photo:photo?[{}]:undefined}});
+    }
+    if(url.origin===origin && url.pathname==='/rest/v1/smile_generation_billing' && url.searchParams.has('job_id')){
+      const b=ledger.get(url.searchParams.get('job_id')!.slice(3));
+      return Response.json(b?[{user_id:b.user,state:b.state,generations:b.price,expires_at:new Date(Date.now()+660000).toISOString()}]:[]);
     }
     if (url.origin === origin && url.pathname === '/rest/v1/smile_generation_billing') {
       const user = Number(url.searchParams.get('user_id')?.replace('eq.', ''));
+      if (url.searchParams.get('select')==='job_id,state') {
+        return Response.json([...ledger].reverse().filter(([,r])=>r.user===user && r.state!=='refunded')
+          .map(([job_id,r])=>({job_id,state:r.state})).slice(0,5));
+      }
       const gift = [...ledger.values()].find(row => row.user === user && row.price === 0 && row.state !== 'refunded');
       return Response.json(user === 107 ? (gift ? [{ state: gift.state }] : []) : [{ state: 'charged' }]);
     }
@@ -581,12 +621,55 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       providerReady = true;
       const done = await (await call(107,{action:'status',jobId:winner})).json();
       assertEquals([done.status,done.billing,done.generationCost],['done','charged',0]);
+      assertEquals(await (await call(107,{action:'latest'})).json(),{jobId:winner,status:'done'});
+      assertEquals(await (await call(101,{action:'latest',user_id:107})).json(),{jobId:null});
+      assertEquals((await call(107,{action:'latest'},false)).status,401);
       assertEquals((await call(107,{action:'delete',jobId:winner})).status,200);
+      assertEquals(await (await call(107,{action:'latest'})).json(),{jobId:null});
       assertEquals((await call(107,{action:'prepare',consent:true,confirmedCost:0})).status,409);
       const next = await prepare(107,3);
       assertEquals((await call(107,{...generation,jobId:next})).status,402);
       assertEquals(balances.get(107),0);
       assertEquals(providerCalls,callsBefore+4);
+      Deno.env.set('SMILE_BACKGROUND','1');
+      balances.set(103,30);
+      const tick=(jobId:string,secret='fixture-internal')=>handler!(new Request(origin+'/functions/v1/smile-preview',{
+        method:'POST',headers:{'content-type':'application/json','x-internal-secret':secret},
+        body:JSON.stringify({action:'worker',jobId,user_id:12345})}));
+      for(const delivery of ['none','photo-v1','link-v1','unapproved','deleted','unknown'] as const){
+        providerReady=false;providerSubmissionMode=delivery==='unknown'?'unknown':'pending';
+        const before=providerCalls, messages=outgoing.length;
+        const jobId=await prepare(103,3);
+        const request={action:'generate',confirmedCost:3,jobId,delivery:delivery==='deleted'?'photo-v1':delivery,settings:{
+          rehabilitationMode:'total',shade:'A1',shape:'natural',zenithMode:'preserve',translucency:'natural'}};
+        assertEquals((await call(103,request)).status,200);
+        assertEquals((await call(103,request)).status,200);
+        assertEquals(queue.get(jobId)?.payload?.includes('natural'),false);
+        assertEquals((await tick(jobId,'wrong')).status,403);
+        assertEquals(providerCalls,before);
+        // No more app polling. Only the private worker can make progress.
+        assertEquals((await tick(jobId)).status,200);
+        assertEquals(queue.get(jobId)?.payload,null);
+        assertEquals(providerCalls,before+1);
+        await tick(jobId);
+        providerReady=true;
+        if(delivery==='deleted'){
+          await call(103,{action:'status',jobId});
+          await call(103,{action:'delete',jobId});
+        }
+        await Promise.all([tick(jobId),tick(jobId)]);
+        await tick(jobId);
+        assertEquals(ledger.get(jobId)?.state,delivery==='unknown'?'reserved':'charged',delivery);
+        assertEquals(providerCalls,before+1);
+        const sent=delivery==='photo-v1'||delivery==='link-v1';
+        assertEquals(outgoing.length,messages+(sent?1:0),delivery);
+        if(sent){
+          const msg=outgoing.at(-1)!;
+          assertEquals([msg.to,msg.photo,msg.spoiler],[103,delivery==='photo-v1',delivery==='photo-v1']);
+          assert(msg.markup.includes('try_result_'+jobId));
+          assertEquals(queue.get(jobId)?.receipt,'sent');
+        }
+      }
     });
   } finally {
     globalThis.fetch = originalFetch;

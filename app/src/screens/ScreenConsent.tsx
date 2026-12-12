@@ -6,6 +6,7 @@ import { useMainButton } from '../telegram/useMainButton';
 import { useRouter } from '../router/Router';
 import { useApp } from '../state/AppContext';
 import { CROSSBORDER_CONSENT_CHECKBOX, PD_CONSENT_CHECKBOX } from '../lib/consent';
+import { smileResultId } from '../lib/smile-job-id';
 import { getStartParam, WebApp } from '../telegram/webapp';
 
 /**
@@ -61,7 +62,7 @@ export function ScreenConsent() {
       setErr('');
       giveConsent(pd, crossBorder)
         .then(() => {
-          if ((getStartParam() === 'try_smile' || getStartParam().startsWith('smile_')) && user.canSmilePreview) {
+          if (smileResultId(getStartParam()) || ((getStartParam() === 'try_smile' || getStartParam().startsWith('smile_')) && user.canSmilePreview)) {
             reset('smile-preview');
             return;
           }

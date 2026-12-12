@@ -1,0 +1,53 @@
+.lf-actions { display: grid; grid-auto-rows: 1fr; gap: 12px; }
+.lf-action {
+  position: relative;
+  width: 100%;
+  min-height: 154px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 17px 20px 21px;
+  border: none;
+  border-radius: 28px;
+  overflow: hidden;
+  text-align: left;
+  font: inherit;
+  background: var(--c-accent);
+  color: var(--c-ink);
+  cursor: pointer;
+  transition: transform .15s;
+}
+.lf-action:active { transform: scale(.985); }
+.lf-action:focus-visible { outline: 2px solid var(--c-on-dark); outline-offset: 2px; }
+.lf-action-top { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: auto; }
+.lf-action-price { padding: 6px 10px; border-radius: 30px; background: rgba(15,18,33,.09); font-size: 10px; line-height: 1.25; letter-spacing: .45px; font-weight: 650; text-transform: uppercase; }
+.lf-action-go { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--c-ink); color: var(--c-accent); }
+.lf-action-title { margin-top: 15px; font-size: clamp(21px,6.4vw,27px); font-weight: 600; line-height: 1.12; letter-spacing: -.65px; }
+.lf-action-hint { opacity: .8; font-size: 12px; line-height: 1.4; }
+.lf-action-title, .lf-action-hint { max-width: calc(100% - 56px); overflow-wrap: anywhere; }
+.lf-action-art {
+  position: absolute;
+  right: -7px;
+  bottom: -16px;
+  width: 76px;
+  height: 93px;
+  padding: 0 7px 11px 0;
+  border-radius: 16px;
+  border: 5px solid var(--c-ink);
+  background: var(--c-card-dd);
+  color: var(--c-accent);
+  opacity: .6;
+  transform: rotate(8deg);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+@media (max-width: 365px) {
+  .lf-action { padding: 16px; min-height: 142px; border-radius: 24px; }
+  .lf-action-art { right: -16px; width: 66px; height: 80px; }
+  .lf-action-title, .lf-action-hint { max-width: calc(100% - 42px); }
+  .lf-action-hint { font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) { .lf-action { transition: none; } }

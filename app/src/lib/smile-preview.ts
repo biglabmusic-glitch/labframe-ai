@@ -28,6 +28,7 @@ export interface NormalizedSmilePhoto {
   height: number;
 }
 export interface SmilePreparedJob {
+  background?: boolean;
   jobId: string;
   photo: { uploadUrl: string; path: string };
   mask: { uploadUrl: string; path: string };
@@ -105,8 +106,12 @@ export function prepareSmileJob(signal?: AbortSignal, expectedProvider:'polza'|'
 }
 
 export function generateSmilePreview(jobId: string, settings: SmileSettings, signal?: AbortSignal,
-  confirmedCost?: number): Promise<SmileJobStatus> {
-  return request({ action: 'generate', jobId, settings, confirmedCost }, signal);
+  confirmedCost?: number, delivery?: 'link-v1' | 'photo-v1'): Promise<SmileJobStatus> {
+  return request({ action: 'generate', jobId, settings, confirmedCost, delivery }, signal);
+}
+
+export function latestSmileJob(signal: AbortSignal): Promise<{jobId: string | null; status?: 'done' | 'processing'}> {
+  return request({action:'latest'}, signal);
 }
 
 export function getSmileJobStatus(jobId: string, signal?: AbortSignal): Promise<SmileJobStatus> {

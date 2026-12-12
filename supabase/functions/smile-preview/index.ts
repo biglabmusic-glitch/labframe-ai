@@ -1,4 +1,6 @@
-// Изолированная обработка примерок. Ни jobs, ни публичный results, ни отправка фото боту здесь не используются.
+// Private, per-owner jobs. Telegram delivery is a separate choice for each new image.
+import { deliveryChoice } from '../_shared/smile-delivery.ts';
+import { backgroundEnabled, internalRequest, readWorkerJob, restoreSettings, enqueue, claimSubmission, acknowledged, cancelDelivery, notifyOwner } from './worker.ts';
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { CURRENT_CONSENT_VERSION } from '../_shared/legal-consent.ts';
 import { smileGiftState } from '../_shared/smile-gift.ts';
@@ -235,12 +237,13 @@ async function failJob(paths: Paths, manifest: SmileManifest, error: unknown) {
       }).catch(() => {});
 }
 
-async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSettings) {
+async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSettings, durable = false) {
   const signal = AbortSignal.timeout(SMILE_TIMEOUT_MS);
   let submitted=false;
   try {
     const loaded = await loadJobInputs(paths, manifest, signal);
     const cropped = await withSmileSignal(smileProviderInputs(loaded.inputs), signal);
+    if (durable && !await claimSubmission(manifest.jobId)) return;
     submitted=true;
     const task = manifest.providerName==='fal' ? await createFalSmileTask({photoData:cropped.photo,maskData:cropped.mask,settings,signal,model:manifest.providerModel}) : await createSmileTask({
       photoData: cropped.photo, maskData: cropped.mask, settings,
@@ -252,16 +255,19 @@ async function runJob(paths: Paths, manifest: SmileManifest, settings: SmileSett
         const accepted = { ...manifest, providerId: id, updatedAt: Date.now() };
         await saveManifest(paths, accepted);
         manifest = accepted;
+        if (durable) await acknowledged(manifest.jobId);
       },
     });
     if(task.id && manifest.providerId !== task.id){
       const accepted={...manifest,providerId:task.id,updatedAt:Date.now()};
       await saveManifest(paths,accepted);
       manifest=accepted;
+      if (durable) await acknowledged(manifest.jobId);
     }
     if (task.status === 'done') await completeJob(paths, manifest, task.image, signal, loaded);
   } catch (error) {
     const code = safeSmileError(error).code;
+    if(durable && !submitted && ['storage_error','timeout','missing_upload'].includes(code)) return;
     if(submitted && ['provider_unavailable','provider_response','timeout','storage_error'].includes(code)){
       // Resume acknowledged tasks by ID; an unacknowledged POST may already be
       // paid as well. Neither download failures nor timeouts can resubmit it.
@@ -293,9 +299,43 @@ async function resumeJob(paths: Paths, manifest: ActiveSmile): Promise<ActiveSmi
   return await recover(paths, await loadManifest(paths, manifest.userId, manifest.jobId));
 }
 
+async function processBackground(req:Request):Promise<Response> {
+  if(!internalRequest(req)||!backgroundEnabled())return privateJson({error:'forbidden'},403);
+  try {
+    const {action,jobId}=await readBody(req);
+    if(action!=='worker'||typeof jobId!=='string'||!/^([a-f0-9-]){36}$/.test(jobId))return privateJson({error:'bad_job'},400);
+    const job=await readWorkerJob(jobId);
+    if(!job)return privateJson({state:'absent'});
+    const paths=smilePaths(job.owner,jobId);
+    const {data:bucket,error}=await db.storage.getBucket(BUCKET);
+    if(error||!bucket||bucket.public!==false)throw new SmileError('private_storage_required',503);
+    if(job.state==='reserved') {
+      const raw=await loadManifest(paths,job.owner,jobId);
+      if(raw.generationCost!==job.cost)throw new SmileError('storage_error',503);
+      const active=await recover(paths,raw);
+      if(active.status==='processing' && active.providerId) {
+        await resumeJob(paths,active);
+      } else if(active.status==='processing' && job.payload && job.expires>Date.now()+60000) {
+        const settings=await restoreSettings(job.payload,await jobKey(job.owner,jobId),jobId);
+        await runJob(paths,raw,settings,true);
+      }
+    }
+    await notifyOwner(jobId,async(owner)=>{
+      const manifest=await recover(paths,await loadManifest(paths,owner,jobId));
+      if(manifest.status!=='done'||manifest.billing!=='charged'||manifest.generationCost!==job.cost)
+        throw new SmileError('result_missing');
+      const cipher=await download(paths.result,'result_missing');
+      if(cipher.size>SMILE_MAX_BYTES+SMILE_CIPHER_OVERHEAD)throw new SmileError('image_too_large');
+      return decryptSmileBytes(new Uint8Array(await cipher.arrayBuffer()),await jobKey(owner,jobId),jobId,'result');
+    });
+    return privateJson({ok:true});
+  } catch (error) {return privateJson({error:safeSmileError(error).code},503);}
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return corsPreflight();
   if (req.method !== 'POST') return privateJson({ error: 'method' }, 405);
+  if (req.headers.has('x-internal-secret')) return await processBackground(req);
   const auth = await authorize(req);
   if ('response' in auth) return auth.response;
   const userId = auth.user.id;
@@ -310,8 +350,30 @@ Deno.serve(async (req) => {
     const { data: bucket, error: bucketError } = await io(db.storage.getBucket(BUCKET));
     if (bucketError || !bucket || bucket.public !== false) throw new SmileError('private_storage_required', 503);
 
-    if ((body.action === 'prepare' || body.action === 'generate') && (!row?.consent_at || row.consent_version !== CURRENT_CONSENT_VERSION)) {
+    if ((body.action === 'prepare' || body.action === 'generate' || body.action === 'latest') && (!row?.consent_at || row.consent_version !== CURRENT_CONSENT_VERSION)) {
       throw new SmileError('permission_required', 403);
+    }
+    if (body.action === 'latest') {
+      // Only the authenticated owner's job pointer. No photos or signed links until they open it.
+      const { data, error } = await io(db.from('smile_generation_billing').select('job_id,state')
+        .eq('user_id',userId).in('state',['reserved','charged'])
+        .gt('expires_at',new Date(Date.now()-SMILE_PREPARED_TTL_MS).toISOString())
+        .order('expires_at',{ascending:false}).limit(5));
+      if (error || !data) throw new SmileError('storage_error',503);
+      for (const item of data) {
+        try {
+          const paths=smilePaths(userId,item.job_id);
+          const manifest=await loadManifest(paths,userId,item.job_id);
+          if (Date.now()-manifest.createdAt>SMILE_PREPARED_TTL_MS) continue;
+          const current=await recover(paths,manifest);
+          if (current.status==='processing'||current.status==='done') {
+            return privateJson({jobId:item.job_id,status:current.status});
+          }
+        } catch (error) {
+          if (!(error instanceof SmileError && error.code==='job_not_found')) throw error;
+        }
+      }
+      return privateJson({jobId:null});
     }
     if (body.action === 'prepare') {
       if (body.consent !== true) throw new SmileError('permission_required');
@@ -339,7 +401,7 @@ Deno.serve(async (req) => {
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.mask, { upsert: false })),
       ]);
       if (photo.error || mask.error || !photo.data || !mask.data) throw new SmileError('storage_error', 503);
-      return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
+      return privateJson({ jobId, encryption, background:paidRelease && backgroundEnabled(), rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
         ...(paidRelease ? { generationCost } : {}),
         photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
     }
@@ -377,6 +439,7 @@ Deno.serve(async (req) => {
           if (locked.status === 'prepared') throw new SmileError('storage_error', 503);
         }
       }
+      if (backgroundEnabled() && manifest.generationCost!==undefined) await cancelDelivery(manifest.jobId);
       const { error: tombstoneError } = await io(db.storage.from(BUCKET).upload(paths.running, JSON.stringify({
         startedAt: Date.now(), deleted: true,
       }), { upsert: true, contentType: 'application/json', cacheControl: '0' }));
@@ -393,7 +456,10 @@ Deno.serve(async (req) => {
     const settings = validateSmileSettings(body.settings);
     if (!Deno.env.get('POLZA_API_KEY')) throw new SmileError('not_configured', 503);
     const runtime = (globalThis as unknown as { EdgeRuntime?: { waitUntil: (work: Promise<unknown>) => void } }).EdgeRuntime;
-    if (!runtime?.waitUntil) throw new SmileError('runtime_unavailable', 503);
+    const durable=paidRelease && backgroundEnabled();
+    const delivery=deliveryChoice(body.delivery);
+    if (delivery!=='none' && (!durable||!settings.rehabilitationMode)) throw new SmileError('runtime_unavailable',503);
+    if (!durable && !runtime?.waitUntil) throw new SmileError('runtime_unavailable', 503);
     await requireRate(userId, 'smile-generate', 20);
     await requireRate(0,'smile-daily-budget',boundedInt(Deno.env.get('SMILE_GENERATIONS_PER_DAY'),100,10000),86400);
     const reservation = paidRelease ? await reserveBilling(manifest) : null;
@@ -420,7 +486,11 @@ Deno.serve(async (req) => {
       if (reservation) await failJob(paths, processing, error);
       throw error;
     }
-    runtime.waitUntil(runJob(paths, processing, settings));
+    if(durable) {
+      // A committed insert also schedules the first worker in the same DB transaction.
+      // An ambiguous response must never fall back to a second submission.
+      await enqueue(manifest.jobId,await jobKey(userId,manifest.jobId),settings,delivery);
+    } else runtime!.waitUntil(runJob(paths, processing, settings));
     return privateJson({ jobId: manifest.jobId, status: 'processing',
       ...(reservation ? { billing: 'reserved', balance: reservation.balance, generationCost: manifest.generationCost } : {}) });
   } catch (error) {

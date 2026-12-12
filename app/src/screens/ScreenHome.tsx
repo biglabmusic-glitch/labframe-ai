@@ -1,7 +1,6 @@
 import { Screen } from '../components/Screen';
 import { Card } from '../components/primitives/Card';
 import { CircleBtn } from '../components/primitives/CircleBtn';
-import { Tag } from '../components/primitives/Tag';
 import { BrandMark } from '../components/primitives/BrandMark';
 import { UsageBar } from '../components/UsageBar';
 import {
@@ -14,8 +13,7 @@ import { useMainButton } from '../telegram/useMainButton';
 import { useRouter, type RouteId } from '../router/Router';
 import { WebApp } from '../telegram/webapp';
 import { SUPPORT_URL } from '../constants';
-import { readSmileJobId } from '../lib/smile-job-id';
-import { pluralGenerations } from '../lib/plans';
+import { HomeActions } from '../components/HomeActions';
 
 const STYLE_LABELS: Record<string, string> = {
   dark: 'Premium Dark',
@@ -29,15 +27,13 @@ const FORMAT_LABELS: Record<string, string> = {
 };
 
 export function ScreenHome() {
-  const { user, brand, history, resetDraft, setDraft, balanceLoaded, balanceKnown } = useApp();
+  const { user, brand, history, setDraft, balanceLoaded, balanceKnown } = useApp();
   const { push } = useRouter();
 
   useBackButton(() => WebApp?.close?.());
   useMainButton(null);
 
   const go = (r: RouteId) => () => push(r);
-  const canOpenSmile = user.canSmilePreview || Boolean(readSmileJobId(user.telegramId));
-  const smileCost = user.smileGenerationCost;
 
   // Тап по работе в ленте → открыть её результат.
   // ScreenResult тянет картинку/подпись по lastJobId из sessionStorage,
@@ -189,72 +185,7 @@ export function ScreenHome() {
         />
       </div>
 
-      {/* huge CTA */}
-      <div style={{ padding: '0 16px 12px' }}>
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => {
-            resetDraft();
-            push('upload');
-          }}
-          style={{
-            position: 'relative',
-            borderRadius: 28,
-            overflow: 'hidden',
-            background: 'var(--c-accent)',
-            color: 'var(--c-ink)',
-            padding: '20px 20px 22px',
-            minHeight: 168,
-            cursor: 'pointer',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Tag kind="dark" style={{ fontSize: 10 }}>
-              основной флоу
-            </Tag>
-            <CircleBtn size={36} kind="dark">
-              <IconArrow size={16} color="var(--c-accent)" />
-            </CircleBtn>
-          </div>
-          <div style={{ marginTop: 30 }}>
-            <div style={{ fontSize: 26, fontWeight: 600, letterSpacing: -0.6, lineHeight: 1.05 }}>
-              Создать пост
-            </div>
-            <div style={{ fontSize: 13, opacity: 0.65, marginTop: 6 }}>
-              Фото → стиль → бренд → готово за 20 секунд
-            </div>
-          </div>
-          <div
-            style={{
-              position: 'absolute',
-              right: -10,
-              bottom: -20,
-              width: 90,
-              height: 110,
-              borderRadius: 16,
-              background: 'var(--c-ink)',
-              padding: 6,
-              transform: 'rotate(8deg)',
-              opacity: 0.55,
-            }}
-          >
-            <div
-              style={{
-                width: '100%',
-                height: '100%',
-                borderRadius: 12,
-                background: 'var(--c-card-dd)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <IconTooth size={28} color="var(--c-accent)" />
-            </div>
-          </div>
-        </div>
-      </div>
+      <div style={{ padding: '0 16px 12px' }}><HomeActions /></div>
 
       {/* Если профиль не заполнен — большой CTA. Без него AI не знает имя/лого/хэштеги
           и работает в обезличенном режиме. */}
@@ -363,30 +294,9 @@ export function ScreenHome() {
         )}
       </div>
 
-      {(canOpenSmile || admin) && (
+      {admin && (
         <div style={{ padding: '0 16px 12px' }}>
-          {canOpenSmile && <Card
-            kind="dark"
-            pad={16}
-            radius={18}
-            onClick={() => push('smile-preview')}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10,
-              background: 'rgba(147,213,225,0.08)',
-              border: '1px solid rgba(147,213,225,0.25)',
-            }}
-          >
-            <IconTooth size={26} color="var(--c-accent)" />
-            <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 14, fontWeight: 600 }}>{user.canSmilePreview ? 'Примерить улыбку' : 'Открыть примерку'}</div>
-              <div style={{ fontSize: 11, color: 'var(--c-on-dark-2)', marginTop: 3 }}>
-                {user.smileGiftAvailable ? '1 примерка бесплатно · далее 3 генерации' : smileCost ? '1 примерка улыбки = ' + smileCost + ' ' + pluralGenerations(smileCost) : 'Закрытый тест · фото под защитой'}
-              </div>
-            </div>
-            <Tag kind="dark" style={{ fontSize: 9 }}>ТЕСТ</Tag>
-            <IconArrow size={14} color="var(--c-accent)" />
-          </Card>}
-          {admin && <Card
+          <Card
             kind="dark"
             pad={12}
             radius={16}
@@ -407,7 +317,7 @@ export function ScreenHome() {
               </div>
             </div>
             <IconArrow size={14} color="var(--c-on-dark-3)" />
-          </Card>}
+          </Card>
         </div>
       )}
 
@@ -418,9 +328,9 @@ export function ScreenHome() {
               <IconTooth size={18} color="var(--c-accent)" />
             </CircleBtn>
             <div>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>Здесь появятся ваши посты</div>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>Здесь появятся ваши фото</div>
               <div style={{ fontSize: 11.5, color: 'var(--c-on-dark-2)', marginTop: 2 }}>
-                Создайте первый — лента будет с миниатюрами.
+                Обработайте первое фото, чтобы сохранить его в ленте.
               </div>
             </div>
           </Card>

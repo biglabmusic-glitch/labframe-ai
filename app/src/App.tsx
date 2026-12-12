@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { AppProvider, useApp } from './state/AppContext';
 import { RouterProvider, useRouter, type RouteId } from './router/Router';
+import { smileResultId } from './lib/smile-job-id';
 import { getStartParam, initTelegramWebApp } from './telegram/webapp';
 import { Splash } from './components/Splash';
 import { StartupNotice } from './components/StartupNotice';
@@ -107,7 +108,8 @@ function AppRouter({ ready }: { ready: boolean }) {
 
   // Do not mount the router with a wrong initial route while invite redemption
   // is still running after the ordinary app's six-second loading failsafe.
-  if (inviteLaunch && !balanceKnown && syncing) return <Splash />;
+  const resultLaunch = smileResultId(getStartParam());
+  if ((inviteLaunch || resultLaunch) && !balanceKnown && syncing) return <Splash />;
   if (inviteLaunch && !user.canSmilePreview) {
     return <ScreenSmileInviteNotice
       status={balanceKnown ? user.smileInviteStatus : 'unavailable'}
@@ -121,7 +123,7 @@ function AppRouter({ ready }: { ready: boolean }) {
   // согласие давно дал, — сохранить его в этот момент всё равно невозможно.
   const needConsent = consentKnown && !consentAt;
   const initial: RouteId = needConsent ? 'consent'
-    : (inviteLaunch || getStartParam() === 'try_smile') && user.canSmilePreview ? 'smile-preview'
+    : resultLaunch || ((inviteLaunch || getStartParam() === 'try_smile') && user.canSmilePreview) ? 'smile-preview'
     : onboarded ? 'home' : 'welcome';
   return (
     <RouterProvider initial={initial}>
