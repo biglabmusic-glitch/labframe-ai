@@ -5,12 +5,13 @@ import '../styles/smile-release.css';
 
 const seenInSession = new Set<string>();
 
-export function SmileReleaseNotice({ accountId, cost, onTry }: {
+export function SmileReleaseNotice({ accountId, cost, gift, onTry }: {
   accountId: number;
   cost: number;
+  gift?: boolean;
   onTry: () => void;
 }) {
-  const key = `labframe.update.smile-launch.v2:${accountId}`;
+  const key = `labframe.update.smile-launch.v3:${accountId}`;
   const [dismissed, setDismissed] = useState(() => {
     try { return seenInSession.has(key) || localStorage.getItem(key) === '1'; }
     catch { return seenInSession.has(key); }
@@ -35,12 +36,13 @@ export function SmileReleaseNotice({ accountId, cost, onTry }: {
     <div className="smile-release-mark" aria-hidden="true"><IconTooth size={30} /></div>
     <p className="smile-release-kicker">Обновление LabFrame</p>
     <h2 id="smile-release-title">Примерка улыбки</h2>
-    <p id="smile-release-description">Выберите фото. LabFrame сам найдёт улыбку. Настройте форму и оттенок зубов, сравните фото до и после и скачайте результат.</p>
+    <p id="smile-release-description">Покажите пациенту возможную улыбку прямо на консультации. Сделайте фото, выберите форму и оттенок зубов, а затем вместе сравните «до» и «после».</p>
     <div className="smile-release-price">
-      <strong>1 примерка улыбки = {cost} {pluralGenerations(cost)} LabFrame</strong>
-      <span>Баланс общий с фото работ. Загрузка фото и скачивание результата бесплатны.</span>
+      <strong>{gift ? 'Первая примерка бесплатно' : `1 примерка улыбки = ${cost} ${pluralGenerations(cost)} LabFrame`}</strong>
+      {gift && <span>Дальше — {cost} {pluralGenerations(cost)} за каждую примерку. Для первой пополнять баланс не нужно.</span>}
+      {!gift && <span>Баланс общий с фото работ. Загрузка фото и скачивание результата бесплатны.</span>}
     </div>
-    <button type="button" className="smile-release-action" onClick={() => { dismiss(); onTry(); }}>Примерить улыбку</button>
+    <button type="button" className="smile-release-action" onClick={() => { dismiss(); onTry(); }}>{gift ? 'Примерить бесплатно' : 'Примерить улыбку'}</button>
     <button type="button" className="smile-release-dismiss" onClick={dismiss}>Позже</button>
   </dialog>;
 }

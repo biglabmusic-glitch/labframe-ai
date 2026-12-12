@@ -37,6 +37,7 @@ export interface SmilePreparedJob {
   generationCost?: number;
 }
 export interface SmileJobStatus {
+  generationCost?: number;
   jobId: string;
   status: 'prepared' | 'processing' | 'done' | 'failed';
   stage?: 'submitting' | 'processing' | 'confirmation_pending';
@@ -256,7 +257,9 @@ export async function downloadSmilePng(blob: Blob, url: string, jobId: string): 
 export function smileErrorMessage(error: unknown): string {
   if (error instanceof SmilePreviewError) {
     if (error.status === 401) return 'Откройте мини-приложение заново через Telegram, чтобы подтвердить вход.';
-    if (error.status === 403) return 'Доступ к закрытому тесту не подтверждён. Попросите администратора проверить приглашение.';
+    if (error.code === 'permission_required') return 'Откройте LabFrame заново и подтвердите обновлённые согласия до запуска примерки.';
+    if (error.status === 403) return 'Не удалось подтвердить доступ к примерке. Откройте LabFrame заново.';
+    if (error.code === 'smile_daily_limit') return 'На сегодня лимит примерок исчерпан. Попробуйте позже. Подарок и баланс сохранены.';
     if (error.status === 429) return 'Слишком много запросов. Подождите немного перед следующей попыткой.';
     if (error.code === 'job_not_found' || error.code === 'expired') return 'Эта примерка уже удалена или срок её хранения истёк. Можно создать новую.';
     if (error.status === 404 || error.code === 'not_configured' || /disabled|not_enabled/.test(error.code)) {
@@ -272,7 +275,7 @@ export function smileErrorMessage(error: unknown): string {
     if (error.code === 'processor_changed') return 'Сервис обработки изменился. Откройте примерку заново и проверьте условия перед согласием.';
     if (error.code === 'smile_update_required') return 'Новые режимы примерки ещё не включены на сервере. Попробуйте позже; фото не отправлено.';
     if (error.code === 'bad_settings') return 'Проверьте настройки улыбки. Уберите из описания имена, контакты и ссылки.';
-    if (error.code === 'permission_required') return 'Откройте LabFrame заново и подтвердите обновлённые согласия до запуска примерки.';
+    if (error.code === 'smile_gift_pending') return 'Бесплатная примерка уже создаётся. Дождитесь её завершения. Генерации не списаны.';
     if (error.code === 'smile_price_changed') return 'Откройте LabFrame заново, чтобы загрузить актуальные условия примерки.';
     if (error.code === 'insufficient_generations') return 'Для примерки нужно 3 генерации. Пополните баланс.';
     if (error.code === 'job_processing' || error.status === 409) return 'Примерка ещё обрабатывается. Дождитесь завершения, затем удалите её.';

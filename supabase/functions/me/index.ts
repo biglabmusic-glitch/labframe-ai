@@ -8,6 +8,7 @@ import { signUrl } from '../_shared/storage.ts';
 import { ensureRefCode, referralStats } from '../_shared/referral.ts';
 import { redeemSmileInvite } from '../_shared/smile-invites.ts';
 import { SMILE_GENERATION_COST, smileAccess } from '../_shared/smile-release.ts';
+import { smileGiftState } from '../_shared/smile-gift.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 
 Deno.serve(async (req) => {
@@ -50,11 +51,12 @@ Deno.serve(async (req) => {
   // Эти запросы друг от друга не зависят — отправляем разом. По очереди это
   // четыре круга до базы, и на холодном старте функции они складывались в
   // заметную паузу: пользователь всё это время смотрел на пустой баланс.
-  const [{ data: user }, { data: brand }, refStats] = await Promise.all([
+  const [{ data: user }, { data: brand }, refStats, gift] = await Promise.all([
     db.from('users').select('*').eq('id', tg.id).single(),
     db.from('brand').select('*').eq('user_id', tg.id).maybeSingle(),
     // Таблиц рефералов может не быть до миграции — /me из-за этого не валим.
     referralStats(tg.id).catch(() => ({ referralsCount: 0, referralsPaid: 0 })),
+    smileGiftState(tg.id),
     // Синхронизация флага админа в БД. Результат не читаем: ниже isAdmin всё
     // равно считается с учётом envIsAdmin, так что гонка с select безопасна.
     // Колонки is_admin могло ещё не быть — глушим ошибку.
@@ -108,7 +110,7 @@ Deno.serve(async (req) => {
       credits:    user.credits ?? 0,
       isAdmin,
       canSmilePreview: smile.allowed,
-      ...(smile.paid ? { smileGenerationCost: SMILE_GENERATION_COST } : {}),
+      ...(smile.paid ? { smileGenerationCost: SMILE_GENERATION_COST, smileGiftAvailable: gift !== 'charged' } : {}),
       smileProvider: Deno.env.get('SMILE_PROVIDER')==='fal'?'fal':'polza',
       smileInviteStatus,
       // Согласие на обработку персональных данных: фронт по нему решает,

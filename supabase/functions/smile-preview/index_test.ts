@@ -43,7 +43,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
   const previous = new Map(Object.keys(environment).map((name) => [name, Deno.env.get(name)]));
   for (const [name, value] of Object.entries(environment)) Deno.env.set(name, value);
   const objects = new Map<string, Uint8Array>();
-  const ledger = new Map<string, { user: number; state: 'reserved' | 'charged' | 'refunded' }>();
+  const ledger = new Map<string, { user: number; price: number; state: 'reserved' | 'charged' | 'refunded' }>();
   const balances = new Map<number, number>();
   let handler: ((request: Request) => Promise<Response>) | undefined;
   let permissionsFail = false, bucketPublic = false, providerCalls = 0;
@@ -70,22 +70,29 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       const id = Number(url.searchParams.get('id')?.replace('eq.', ''));
       return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,consent_at:new Date().toISOString(),consent_version:id === 106 ? 2 : 3 }]);
     }
+    if (url.origin === origin && url.pathname === '/rest/v1/smile_generation_billing') {
+      const user = Number(url.searchParams.get('user_id')?.replace('eq.', ''));
+      const gift = [...ledger.values()].find(row => row.user === user && row.price === 0 && row.state !== 'refunded');
+      return Response.json(user === 107 ? (gift ? [{ state: gift.state }] : []) : [{ state: 'charged' }]);
+    }
     if (url.origin === origin && url.pathname === '/rest/v1/rpc/hit_rate_limit') return Response.json(true);
     if (url.origin === origin && url.pathname.startsWith('/rest/v1/rpc/') &&
-      ['reserve_smile_generations', 'settle_smile_generations'].some((rpc) => url.pathname.endsWith('/' + rpc))) {
-      const { p_user_id: user, p_job_id: id, p_failed: failed } = await request.json();
+      ['reserve_smile_quote', 'settle_smile_generations'].some((rpc) => url.pathname.endsWith('/' + rpc))) {
+      const { p_user_id: user, p_job_id: id, p_expected: price, p_failed: failed } = await request.json();
       const existing = ledger.get(id);
       const balance = balances.get(user) ?? 0;
-      if (url.pathname.endsWith('/reserve_smile_generations')) {
+      if (url.pathname.endsWith('/reserve_smile_quote')) {
         if (existing) return Response.json({ state: existing.user === user ? existing.state : 'unavailable' });
-        if (balance < 3) return Response.json({ state: 'insufficient_generations', balance });
-        ledger.set(id, { user, state: 'reserved' }); balances.set(user, balance - 3);
-        return Response.json({ state: 'started', balance: balance - 3 });
+        if (user === 107 && [...ledger.values()].some(r => r.user === user && r.state === 'reserved' && r.price === 0))
+          return Response.json({ state: 'gift_pending', balance });
+        if (balance < price) return Response.json({ state: 'insufficient_generations', balance });
+        ledger.set(id, { user, price, state: 'reserved' }); balances.set(user, balance - price);
+        return Response.json({ state: 'started', balance: balance - price });
       }
       if (!existing || existing.user !== user) return Response.json('none');
       if (existing.state === 'reserved') {
         if (objects.has(`${user}/smile-pilot/${id}/result.enc`)) existing.state = 'charged';
-        else if (failed) { existing.state = 'refunded'; balances.set(user, balance + 3); }
+        else if (failed) { existing.state = 'refunded'; balances.set(user, balance + existing.price); }
       }
       return Response.json(existing.state);
     }
@@ -492,11 +499,11 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       providerSubmissionMode = 'pending';
       const callsBefore = providerCalls;
       const settings = { teeth:[11], shades:{'11':'A1'}, shape:'original', zenithMode:'preserve', translucency:'natural' };
-      const prepare = async () => {
-        const response = await call(103, { action:'prepare', consent:true, confirmedCost:3 });
+      const prepare = async (user = 103, price = 3) => {
+        const response = await call(user, { action:'prepare', consent:true, confirmedCost:price });
         assertEquals(response.status, 200);
         const job = await response.json();
-        assertEquals(job.generationCost, 3);
+        assertEquals(job.generationCost, price);
         const photo = new Image(64,64).fill(0xaabbccff), mask = new Image(64,64).fill(0x000000ff);
         for (let y=40; y<46; y++) for (let x=20; x<32; x++) mask.setPixelAt(x+1,y+1,0xffffffff);
         for (const [kind, image, path] of [['photo',photo,job.photo.path],['mask',mask,job.mask.path]] as const) {
@@ -551,6 +558,35 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
       }
       assertEquals(balances.get(103),3);
       assertEquals(providerCalls,callsBefore+2);
+
+      // Two tabs with the same zero-price quote must never produce a paid fallback.
+      balances.set(107, 0);
+      assertEquals((await call(107,{action:'prepare',consent:true,confirmedCost:3})).status,409);
+      const first = await prepare(107,0);
+      const second = await prepare(107,0);
+      const free = { ...generation, jobId:first, confirmedCost:0 };
+      assertEquals((await call(107,free)).status,200);
+      await Promise.all(work);
+      const returned = await (await call(107,{action:'status',jobId:first})).json();
+      assertEquals([returned.billing, returned.generationCost,balances.get(107)],['refunded',0,0]);
+      providerReady = false;
+      providerSubmissionMode = 'pending';
+      const third = await prepare(107,0);
+      const compete = await Promise.all([second,third].map(jobId => call(107,{...free,jobId})));
+      assertEquals(compete.map(r => r.status).sort(),[200,409]);
+      const winner = compete[0].status === 200 ? second : third;
+      const reservation = await compete.find(r => r.status === 200)!.json();
+      assertEquals([reservation.generationCost, reservation.balance],[0,0]);
+      await Promise.all(work);
+      providerReady = true;
+      const done = await (await call(107,{action:'status',jobId:winner})).json();
+      assertEquals([done.status,done.billing,done.generationCost],['done','charged',0]);
+      assertEquals((await call(107,{action:'delete',jobId:winner})).status,200);
+      assertEquals((await call(107,{action:'prepare',consent:true,confirmedCost:0})).status,409);
+      const next = await prepare(107,3);
+      assertEquals((await call(107,{...generation,jobId:next})).status,402);
+      assertEquals(balances.get(107),0);
+      assertEquals(providerCalls,callsBefore+4);
     });
   } finally {
     globalThis.fetch = originalFetch;

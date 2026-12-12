@@ -1,6 +1,7 @@
 // Изолированная обработка примерок. Ни jobs, ни публичный results, ни отправка фото боту здесь не используются.
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { CURRENT_CONSENT_VERSION } from '../_shared/legal-consent.ts';
+import { smileGiftState } from '../_shared/smile-gift.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 import { db } from '../_shared/db.ts';
 import {createFalSmileTask,pollFalSmileTask,smileProviderConfig} from '../_shared/smile-fal.ts';
@@ -65,7 +66,7 @@ async function loadManifest(paths: Paths, userId: number, jobId: string): Promis
       (manifest.startedAt !== undefined && !Number.isFinite(manifest.startedAt)) ||
       (manifest.providerId !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(manifest.providerId)) ||
       (manifest.providerName !== undefined && !['polza','fal'].includes(manifest.providerName)) ||
-      (manifest.generationCost !== undefined && manifest.generationCost !== SMILE_GENERATION_COST) ||
+      (manifest.generationCost !== undefined && manifest.generationCost !== 0 && manifest.generationCost !== SMILE_GENERATION_COST) ||
       (manifest.providerModel !== undefined && (typeof manifest.providerModel!=='string' || manifest.providerModel.length>200))) throw new Error('manifest');
     return manifest;
   } catch { throw new SmileError('job_not_found', 404); }
@@ -81,9 +82,12 @@ async function settleBilling(manifest: SmileManifest, failed = false): Promise<B
 }
 
 async function reserveBilling(manifest: SmileManifest) {
-  const { data, error } = await io(db.rpc('reserve_smile_generations', {
-    p_user_id: manifest.userId, p_job_id: manifest.jobId,
+  const { data, error } = await io(db.rpc('reserve_smile_quote', {
+    p_user_id: manifest.userId, p_job_id: manifest.jobId, p_expected: manifest.generationCost,
   }));
+  if (!error && data?.state === 'gift_pending') throw new SmileError('smile_gift_pending', 409);
+  if (!error && data?.state === 'price_changed') throw new SmileError('smile_price_changed', 409);
+  if (!error && data?.state === 'denied') throw new SmileError('permission_required', 403);
   if (error || !data || !['started', 'reserved', 'charged', 'refunded', 'insufficient_generations'].includes(data.state)) {
     throw new SmileError('storage_error', 503);
   }
@@ -122,7 +126,7 @@ async function recover(paths: Paths, manifest: SmileManifest): Promise<ActiveSmi
 }
 
 async function statusResponse(paths: Paths, manifest: ActiveSmile): Promise<Response> {
-  const billing = manifest.billing ? { billing: manifest.billing } : {};
+  const billing = manifest.billing ? { billing: manifest.billing, generationCost: manifest.generationCost } : {};
   if (manifest.status === 'done') {
     const { data, error } = await io(db.storage.from(BUCKET).createSignedUrl(paths.result, RESULT_TTL_SEC));
     if (error || !data) throw new SmileError('storage_error', 503);
@@ -155,7 +159,7 @@ async function requireRate(userId: number, action: string, limit: number, window
     p_user_id: userId, p_action: action, p_limit: limit, p_window_sec: windowSec,
   }));
   if (error || typeof data !== 'boolean') throw new SmileError('storage_error', 503);
-  if (!data) throw new SmileError('rate_limited', 429);
+  if (!data) throw new SmileError(action === 'smile-daily-budget' ? 'smile_daily_limit' : 'rate_limited', 429);
 }
 
 async function removeJob(paths: Paths): Promise<void> {
@@ -311,7 +315,14 @@ Deno.serve(async (req) => {
     }
     if (body.action === 'prepare') {
       if (body.consent !== true) throw new SmileError('permission_required');
-      if (paidRelease && body.confirmedCost !== SMILE_GENERATION_COST) throw new SmileError('smile_price_changed', 409);
+      let generationCost: number | undefined;
+      if (paidRelease) {
+        const gift = await io(smileGiftState(userId));
+        if (gift === 'unavailable') throw new SmileError('storage_error', 503);
+        if (gift === 'reserved') throw new SmileError('smile_gift_pending', 409);
+        generationCost = gift === 'available' ? 0 : SMILE_GENERATION_COST;
+        if (body.confirmedCost !== generationCost) throw new SmileError('smile_price_changed', 409);
+      }
       const provider=smileProviderConfig();
       if((body.expectedProvider??'polza')!==provider.providerName)throw new SmileError('processor_changed',409);
       await requireRate(userId, 'smile-prepare', 60);
@@ -321,7 +332,7 @@ Deno.serve(async (req) => {
       const now = Date.now();
       await saveManifest(paths, {
         version: 2, jobId, userId, status: 'prepared', createdAt: now, updatedAt: now, consentAt: now,...provider,
-        ...(paidRelease ? { generationCost: SMILE_GENERATION_COST } : {}),
+        ...(paidRelease ? { generationCost } : {}),
       }, false);
       const [photo, mask] = await Promise.all([
         io(db.storage.from(BUCKET).createSignedUploadUrl(paths.photo, { upsert: false })),
@@ -329,7 +340,7 @@ Deno.serve(async (req) => {
       ]);
       if (photo.error || mask.error || !photo.data || !mask.data) throw new SmileError('storage_error', 503);
       return privateJson({ jobId, encryption, rehabilitationModes: ['total', 'front'], shapes: ['natural', 'original', 'square', 'triangular', 'rounded'],
-        ...(paidRelease ? { generationCost: SMILE_GENERATION_COST } : {}),
+        ...(paidRelease ? { generationCost } : {}),
         photo: { uploadUrl: photo.data.signedUrl, path: paths.photo }, mask: { uploadUrl: mask.data.signedUrl, path: paths.mask } });
     }
 
@@ -411,7 +422,7 @@ Deno.serve(async (req) => {
     }
     runtime.waitUntil(runJob(paths, processing, settings));
     return privateJson({ jobId: manifest.jobId, status: 'processing',
-      ...(reservation ? { billing: 'reserved', balance: reservation.balance } : {}) });
+      ...(reservation ? { billing: 'reserved', balance: reservation.balance, generationCost: manifest.generationCost } : {}) });
   } catch (error) {
     const safe = safeSmileError(error);
     return privateJson({ error: safe.code, message: safe.message }, error instanceof SmileError ? error.status : 503);

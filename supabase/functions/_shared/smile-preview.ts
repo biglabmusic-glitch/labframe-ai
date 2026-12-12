@@ -53,6 +53,8 @@ export interface SmileManifest {
 }
 
 const MESSAGES: Record<string, string> = {
+  smile_daily_limit: 'Достигнут суточный лимит примерок. Подарок и баланс сохранены.',
+  smile_gift_pending: 'Бесплатная примерка уже обрабатывается. Дождитесь результата.',
   smile_price_changed: 'Обновите мини-приложение, чтобы увидеть и подтвердить цену примерки.',
   insufficient_generations: 'Для примерки нужно 3 генерации. Пополните баланс.',
   bad_settings: 'Проверьте выбранные зубы, оттенки и параметры примерки.',

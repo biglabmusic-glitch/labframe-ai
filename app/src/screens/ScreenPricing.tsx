@@ -111,10 +111,11 @@ export function ScreenPricing() {
 
       {smileCost && <section className="smile-package-usage" aria-labelledby="package-usage-heading">
         <h2 id="package-usage-heading">На что хватит генераций</h2>
+        {user.smileGiftAvailable && <p>У вас есть 1 бесплатная примерка. Для неё не нужно покупать пакет.</p>}
         <dl>
           <div><dt>Фото работы</dt><dd>1 генерация</dd></div>
           <div><dt>Фото с декором</dt><dd>3 генерации</dd></div>
-          <div><dt>1 примерка улыбки</dt><dd>= {smileCost} {pluralGenerations(smileCost)}</dd></div>
+          <div><dt>{user.smileGiftAvailable ? 'Следующая примерка' : '1 примерка улыбки'}</dt><dd>= {smileCost} {pluralGenerations(smileCost)}</dd></div>
         </dl>
         <p>Например, с баланса в 20 генераций можно сделать 6 примерок и 2 обычных фото работ.</p>
       </section>}

@@ -145,8 +145,10 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   const activeSource = useRef<LocalSource | null>(null);
   const submitting = useRef(false);
   const allowed = Boolean(user.canSmilePreview || jobId) && isSmilePreviewReady();
-  const smileCost = user.smileGenerationCost;
-  const priceLabel = smileCost ? `${smileCost} ${pluralGenerations(smileCost)}` : '';
+  const [receiptCost, setReceiptCost] = useState<number>();
+  const gift = Boolean(user.smileGiftAvailable && user.smileGenerationCost);
+  const smileCost = gift ? 0 : user.smileGenerationCost;
+  const priceLabel = gift ? 'Бесплатно' : smileCost ? `${smileCost} ${pluralGenerations(smileCost)}` : '';
   const needsBalance = smileCost !== undefined && user.credits < smileCost;
   const busy = phase === 'uploading' || phase === 'processing';
   const editing = phase === 'editing';
@@ -167,7 +169,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   useBackButton(active ? goBack : null);
   useMainButton(active && balanceLoaded && allowed && editing && !cameraOpen ? {
     text: formStep === FORM_STEPS.length - 1
-      ? (needsBalance ? 'Пополнить баланс' : priceLabel ? `Создать примерку · ${priceLabel}` : 'Создать примерку')
+      ? (needsBalance ? 'Пополнить баланс' : gift ? 'Создать бесплатно' : priceLabel ? `Создать примерку · ${priceLabel}` : 'Создать примерку')
       : normalizing ? 'Подготавливаем фото…' :
       formStep === 0 && cropState === 'loading' ? 'Подготавливаем область…' : 'Далее',
     enabled: formStep === FORM_STEPS.length - 1 ? canGenerate || needsBalance : canContinue,
@@ -222,7 +224,13 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   useEffect(() => () => { normalizingRevision.current++; submitController.current?.abort(); }, []);
 
   const syncBilling = useCallback((result: SmileJobStatus) => {
-    if (result.billing) setBilling(result.billing);
+    if (result.billing) {
+      setBilling(result.billing);
+      setReceiptCost(result.generationCost);
+      if (result.generationCost === 0 && result.billing !== 'reserved') {
+        setUser({ smileGiftAvailable: result.billing === 'refunded' });
+      }
+    }
     if (result.balance !== undefined) setUser({ credits: result.balance });
   }, [setUser]);
 
@@ -230,7 +238,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
     if (!billing) return;
     let active = true;
     void api.me().then((profile) => {
-      if (active && profile?.user && profile.user.telegramId === user.telegramId) setUser({ credits: profile.user.credits });
+      if (active && profile?.user && profile.user.telegramId === user.telegramId) setUser({ credits: profile.user.credits, smileGiftAvailable: profile.user.smileGiftAvailable ?? false });
     }).catch(() => {});
     return () => { active = false; };
   }, [billing, setUser, user.telegramId]);
@@ -451,7 +459,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       if (!controller.signal.aborted) {
         if (err instanceof SmilePreviewError && err.balance !== undefined) setUser({ credits: err.balance });
         setError(smileErrorMessage(err));
-        if (preparedId && err instanceof SmilePreviewError && ['insufficient_generations', 'smile_price_changed'].includes(err.code)) {
+        if (preparedId && err instanceof SmilePreviewError && ['insufficient_generations', 'smile_price_changed', 'smile_gift_pending', 'smile_daily_limit', 'rate_limited'].includes(err.code)) {
           await deleteSmileJob(preparedId, controller.signal).catch(() => {});
           await deleteSmileLocalSource(preparedId).catch(() => {});
           if (controller.signal.aborted) return;
@@ -482,7 +490,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       }
       if (controller.signal.aborted) return;
       rememberSmileJobId(user.telegramId, null); setJobId(null); setPhase('editing');
-      setBilling(undefined);
+      setBilling(undefined); setReceiptCost(undefined);
       setFormStep(0);
       activeSource.current = null; setResultImage(null); setConsent(false); setCropOnlyResult(false);
       advanceAfterCrop.current = false;
@@ -517,7 +525,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
 
   return <Screen>
     <div className="smile-page">
-      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{priceLabel ? `1 примерка = ${priceLabel}` : 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
+      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{(editing || receiptCost === undefined ? gift : receiptCost === 0) ? 'Бесплатная примерка' : user.smileGenerationCost ? `1 примерка = ${user.smileGenerationCost} ${pluralGenerations(user.smileGenerationCost)}` : 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
       {allowed && editing && <div className="smile-wizard-step"><StepBadge n={formStep + 1} total={FORM_STEPS.length} /></div>}
       {phase !== 'done' && <header className="smile-hero">
         <span className="smile-eyebrow mono">LABFRAME · SMILE STUDIO</span>
@@ -529,7 +537,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
       {!balanceLoaded ? <div className="smile-status" role="status">Проверяем доступ…</div> : !allowed ?
         <div className="smile-status"><h2>Закрытый тест</h2><p>{!isSmilePreviewReady() ? 'Для примерки нужно подключение к серверу. Откройте рабочее мини-приложение в Telegram.' : 'Доступ к примерке выдаёт администратор. После приглашения откройте приложение заново.'}</p><button type="button" className="smile-secondary" onClick={() => reset('home')}>На главную</button></div> : <>
         {error && <div className="smile-error" role="alert">{error}</div>}
-        {billing === 'refunded' && <p className="smile-billing-receipt" role="status">3 генерации вернулись на баланс.</p>}
+        {billing === 'refunded' && <p className="smile-billing-receipt" role="status">{receiptCost === 0 ? 'Бесплатная примерка снова доступна.' : '3 генерации вернулись на баланс.'}</p>}
         {!localSourceSaved && <p className="smile-error" role="status">Браузер не сохранил исходник для возврата к примерке. Не закрывайте эту страницу до скачивания полного фото.</p>}
 
         {busy && <div className="smile-status" role="status" aria-live="polite">
@@ -552,7 +560,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             <span className="smile-step" aria-hidden="true">✓</span>
             <h1 ref={stepHeading} tabIndex={-1}>{cropOnlyResult ? 'Фрагмент улыбки готов' : 'Примерка готова'}</h1>
           </div>
-          {billing === 'charged' && <p className="smile-billing-receipt">За примерку списано 3 генерации.</p>}
+          {billing === 'charged' && <p className="smile-billing-receipt">{receiptCost === 0 ? 'Бесплатная примерка готова. Генерации не списаны.' : 'За примерку списано 3 генерации.'}</p>}
           <div className="smile-comparison" onPointerDown={moveComparison} onPointerMove={moveComparison}
             style={{ aspectRatio: photo && !cropOnlyResult ? String(photo.width) + ' / ' + photo.height : undefined }}>
             <img src={resultUrl} draggable={false} alt={cropOnlyResult ? 'Обработанный фрагмент улыбки' : 'Вариант улыбки после визуальной примерки'} className="smile-after-image" />
@@ -642,7 +650,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               {priceLabel ? <div className="smile-checkout">
                 <div><span>1 примерка улыбки</span><strong>= {priceLabel}</strong></div>
                 <div><span>На балансе</span><strong>{user.credits} {pluralGenerations(user.credits)}</strong></div>
-                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : `Загрузка и скачивание бесплатны. При запуске зарезервируем ${priceLabel} с общего баланса LabFrame. Спишем за готовую примерку. При ошибке вернём резерв.`}</p>
+                <p>{gift ? 'За эту примерку ничего не спишем. При ошибке подарок сохранится. Каждая следующая примерка стоит 3 генерации LabFrame.' : needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : `Загрузка и скачивание бесплатны. При запуске зарезервируем ${priceLabel} с общего баланса LabFrame. Спишем за готовую примерку. При ошибке вернём резерв.`}</p>
               </div> : <p className="smile-cost-note">В закрытом тесте примерки не списываются с вашего баланса генераций.</p>}
               {cropState !== 'ready' && <p className="smile-micro" role="status">Вернитесь на шаг «Фото улыбки» и подготовьте область рта.</p>}
               {cropState === 'ready' && !consent && <p className="smile-micro">Для запуска отметьте согласие на обработку фото.</p>}

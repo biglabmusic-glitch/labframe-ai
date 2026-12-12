@@ -24,6 +24,7 @@ export interface User {
   /** Сервер возвращает цену, когда этому аккаунту доступна платная примерка. */
   canSmilePreview?: boolean;
   smileGenerationCost?: number;
+  smileGiftAvailable?: boolean;
   smileProvider?: 'polza'|'fal';
   smileInviteStatus?: SmileInviteStatus;
   refCode?: string;

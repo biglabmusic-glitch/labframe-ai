@@ -64,7 +64,8 @@ export function ScreenMyPlan() {
           >
             <div>1 фото работы = 1 генерация</div>
             <div>1 фото с декором = 3 генерации</div>
-            {user.smileGenerationCost && <div>1 примерка улыбки = {user.smileGenerationCost} {pluralGenerations(user.smileGenerationCost)}</div>}
+            {user.smileGiftAvailable && <div style={{ color: 'var(--c-accent)' }}>Вам доступна 1 бесплатная примерка</div>}
+            {user.smileGenerationCost && <div>{user.smileGiftAvailable ? 'Следующая примерка' : '1 примерка улыбки'} = {user.smileGenerationCost} {pluralGenerations(user.smileGenerationCost)}</div>}
             <div>За неудачную обработку ничего не списывается</div>
           </div>
         </Card>

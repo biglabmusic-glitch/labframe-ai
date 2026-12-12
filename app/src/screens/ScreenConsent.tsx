@@ -61,7 +61,7 @@ export function ScreenConsent() {
       setErr('');
       giveConsent(pd, crossBorder)
         .then(() => {
-          if (getStartParam().startsWith('smile_') && user.canSmilePreview) {
+          if ((getStartParam() === 'try_smile' || getStartParam().startsWith('smile_')) && user.canSmilePreview) {
             reset('smile-preview');
             return;
           }

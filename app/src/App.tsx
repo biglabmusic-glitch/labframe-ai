@@ -79,7 +79,7 @@ function Root({ ready }: { ready: boolean }) {
     {(showSmile || toppingUpForSmile) && <div hidden={!showSmile}><SmilePreviewEntry active={showSmile} /></div>}
     {!showSmile && <Screen />}
     {ready && route === 'home' && user.telegramId && user.canSmilePreview && user.smileGenerationCost &&
-      <SmileReleaseNotice key={user.telegramId} accountId={user.telegramId} cost={user.smileGenerationCost}
+      <SmileReleaseNotice key={user.telegramId} accountId={user.telegramId} cost={user.smileGenerationCost} gift={user.smileGiftAvailable}
         onTry={() => push('smile-preview')} />}
   </>;
 }
@@ -121,7 +121,7 @@ function AppRouter({ ready }: { ready: boolean }) {
   // согласие давно дал, — сохранить его в этот момент всё равно невозможно.
   const needConsent = consentKnown && !consentAt;
   const initial: RouteId = needConsent ? 'consent'
-    : inviteLaunch && user.canSmilePreview ? 'smile-preview'
+    : (inviteLaunch || getStartParam() === 'try_smile') && user.canSmilePreview ? 'smile-preview'
     : onboarded ? 'home' : 'welcome';
   return (
     <RouterProvider initial={initial}>
