@@ -380,7 +380,7 @@ export function ScreenHome() {
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 14, fontWeight: 600 }}>{user.canSmilePreview ? 'Примерить улыбку' : 'Открыть примерку'}</div>
               <div style={{ fontSize: 11, color: 'var(--c-on-dark-2)', marginTop: 3 }}>
-                {smileCost ? smileCost + ' ' + pluralGenerations(smileCost) + ' · сравнение до и после' : 'Закрытый тест · фото под защитой'}
+                {smileCost ? '1 примерка улыбки = ' + smileCost + ' ' + pluralGenerations(smileCost) : 'Закрытый тест · фото под защитой'}
               </div>
             </div>
             <Tag kind="dark" style={{ fontSize: 9 }}>ТЕСТ</Tag>

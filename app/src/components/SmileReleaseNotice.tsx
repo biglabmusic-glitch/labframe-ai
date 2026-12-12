@@ -10,7 +10,7 @@ export function SmileReleaseNotice({ accountId, cost, onTry }: {
   cost: number;
   onTry: () => void;
 }) {
-  const key = `labframe.update.smile-launch.v1:${accountId}`;
+  const key = `labframe.update.smile-launch.v2:${accountId}`;
   const [dismissed, setDismissed] = useState(() => {
     try { return seenInSession.has(key) || localStorage.getItem(key) === '1'; }
     catch { return seenInSession.has(key); }
@@ -35,10 +35,10 @@ export function SmileReleaseNotice({ accountId, cost, onTry }: {
     <div className="smile-release-mark" aria-hidden="true"><IconTooth size={30} /></div>
     <p className="smile-release-kicker">Обновление LabFrame</p>
     <h2 id="smile-release-title">Примерка улыбки</h2>
-    <p id="smile-release-description">Загрузите портрет или сделайте селфи. Настройте форму и оттенок зубов и покажите пациенту сравнение до и после.</p>
+    <p id="smile-release-description">Выберите фото. LabFrame сам найдёт улыбку. Настройте форму и оттенок зубов, сравните фото до и после и скачайте результат.</p>
     <div className="smile-release-price">
-      <span>Одна примерка</span>
-      <strong>{cost} {pluralGenerations(cost)}</strong>
+      <strong>1 примерка улыбки = {cost} {pluralGenerations(cost)} LabFrame</strong>
+      <span>Баланс общий с фото работ. Загрузка фото и скачивание результата бесплатны.</span>
     </div>
     <button type="button" className="smile-release-action" onClick={() => { dismiss(); onTry(); }}>Примерить улыбку</button>
     <button type="button" className="smile-release-dismiss" onClick={dismiss}>Позже</button>

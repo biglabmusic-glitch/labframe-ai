@@ -4,6 +4,7 @@ import { Card } from '../components/primitives/Card';
 import { useBackButton } from '../telegram/useBackButton';
 import { useMainButton } from '../telegram/useMainButton';
 import { useRouter } from '../router/Router';
+import { TERMS_SECTIONS, TERMS_TITLE } from '../lib/terms';
 import { LEGAL_EDITION, type PrivacySection } from '../lib/privacy';
 import {
   CROSSBORDER_CONSENT_SECTIONS,
@@ -27,6 +28,20 @@ export function ScreenConsentDoc() {
       <div style={{ padding: '0 16px 24px', display: 'flex', flexDirection: 'column', gap: 10 }}>
         <DocBlock title={PD_CONSENT_TITLE} sections={PD_CONSENT_SECTIONS} />
         <DocBlock title={CROSSBORDER_CONSENT_TITLE} sections={CROSSBORDER_CONSENT_SECTIONS} />
+      </div>
+    </Screen>
+  );
+}
+
+export function ScreenTerms() {
+  const { back } = useRouter();
+  useBackButton(back);
+  useMainButton(null);
+  return (
+    <Screen>
+      <ScreenIntro title="Правила сервиса" sub={`Редакция от ${LEGAL_EDITION}.`} />
+      <div style={{ padding: '0 16px 24px', display: 'grid', gap: 10 }}>
+        <DocBlock title={TERMS_TITLE} sections={TERMS_SECTIONS} />
       </div>
     </Screen>
   );

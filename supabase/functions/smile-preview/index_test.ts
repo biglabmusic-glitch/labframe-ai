@@ -68,7 +68,7 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
     if (url.origin === origin && url.pathname === '/rest/v1/users') {
       if (permissionsFail) return Response.json({ message: 'fixture database unavailable' }, { status: 503 });
       const id = Number(url.searchParams.get('id')?.replace('eq.', ''));
-      return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,consent_at:new Date().toISOString(),consent_version:2 }]);
+      return Response.json(id === 105 ? [] : [{ is_admin: id === 101, smile_tester: id === 102 || id === 104, banned: id === 104,consent_at:new Date().toISOString(),consent_version:id === 106 ? 2 : 3 }]);
     }
     if (url.origin === origin && url.pathname === '/rest/v1/rpc/hit_rate_limit') return Response.json(true);
     if (url.origin === origin && url.pathname.startsWith('/rest/v1/rpc/') &&
@@ -486,6 +486,8 @@ Deno.test('smile API: real auth, closed access, encrypted upload → crop → en
     });
     await test.step('paid release requires a quote, reserves once, refunds failures and respects a paused release', async () => {
       Deno.env.set('SMILE_PUBLIC_RELEASE', '1');
+      assertEquals((await call(106, { action: 'prepare', consent: true, confirmedCost: 3 })).status, 403);
+      assertEquals((await call(103, { action: 'prepare', consent: false, confirmedCost: 3 })).status, 400);
       providerReady = false;
       providerSubmissionMode = 'pending';
       const callsBefore = providerCalls;

@@ -12,6 +12,7 @@ export type RouteId =
   | 'consent'
   | 'privacy'
   | 'consentdoc'
+  | 'terms'
   | 'welcome'
   | 'onboarding'
   | 'home'

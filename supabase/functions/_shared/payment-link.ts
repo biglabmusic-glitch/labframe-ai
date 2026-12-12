@@ -65,7 +65,7 @@ export function buildPaymentLink(
   const product = gift ? `${pkg.credits} генераций LabFrame AI в подарок` : `${pkg.credits} генераций LabFrame AI`;
   // A gift recipient may not be invited to the private pilot.
   const showSmile = paidSmile && (!gift || smilePublicReleaseEnabled());
-  q.set('products[0][name]', showSmile ? `${product} — фото работ и примерка улыбки (3 генерации)` : product);
+  q.set('products[0][name]', showSmile ? `${product} — фото работ и примерки. 1 примерка улыбки = 3 генерации` : product);
   q.set('products[0][price]', String(pkg.priceRub));
   q.set('products[0][quantity]', '1');
 

@@ -24,7 +24,7 @@ import '../styles/smile-release.css';
  */
 export function ScreenPricing() {
   const [selected, setSelected] = useState<string>('p50');
-  const { back } = useRouter();
+  const { back, push } = useRouter();
   const { user, setUser } = useApp();
   const smileCost = user.smileGenerationCost;
   const sel = PACKAGES.find((p) => p.id === selected)!;
@@ -114,10 +114,11 @@ export function ScreenPricing() {
         <dl>
           <div><dt>Фото работы</dt><dd>1 генерация</dd></div>
           <div><dt>Фото с декором</dt><dd>3 генерации</dd></div>
-          <div><dt>Примерка улыбки</dt><dd>{smileCost} {pluralGenerations(smileCost)}</dd></div>
+          <div><dt>1 примерка улыбки</dt><dd>= {smileCost} {pluralGenerations(smileCost)}</dd></div>
         </dl>
-        <p>Можно сочетать фото работ и примерки в одном пакете.</p>
+        <p>Например, с баланса в 20 генераций можно сделать 6 примерок и 2 обычных фото работ.</p>
       </section>}
+      <button type="button" onClick={() => push('terms')} className="labframe-terms-link">Правила оплаты, списания и возврата</button>
 
       <div style={{ padding: '0 16px 14px' }}>
         <div

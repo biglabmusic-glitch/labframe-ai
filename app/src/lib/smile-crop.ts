@@ -19,16 +19,27 @@ const ASSETS = '/models/face-landmarker';
 let landmarker: Promise<import('@mediapipe/tasks-vision').FaceLandmarker> | undefined;
 async function faceModel() {
   if (!landmarker) landmarker = (async () => {
-    const { FaceLandmarker, FilesetResolver } = await import('@mediapipe/tasks-vision');
+    // Fetch the weights while the runtime loads. Only local assets, never a photo.
+    const [{ FaceLandmarker, FilesetResolver }, modelAssetBuffer] = await Promise.all([
+      import('@mediapipe/tasks-vision'),
+      fetch(`${ASSETS}/face_landmarker.task`, { signal: AbortSignal.timeout?.(40_000) }).then(async (response) => {
+        if (!response.ok) throw new Error('face_model_unavailable');
+        return new Uint8Array(await response.arrayBuffer());
+      }),
+    ]);
     const fileset = await FilesetResolver.forVisionTasks(ASSETS);
     return await FaceLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: `${ASSETS}/face_landmarker.task`, delegate: 'CPU' },
+      baseOptions: { modelAssetBuffer, delegate: 'CPU' },
       runningMode: 'IMAGE', numFaces: 2, minFaceDetectionConfidence: 0.6,
       minFacePresenceConfidence: 0.6, outputFaceBlendshapes: false,
     });
   })().catch((error) => { landmarker = undefined; throw error; });
   return await landmarker;
 }
+export async function warmSmileDetector(): Promise<void> {
+  await faceModel();
+}
+
 function canvas(width: number, height: number) {
   const image = document.createElement('canvas'); image.width = width; image.height = height;
   const context = image.getContext('2d', { willReadFrequently: true });

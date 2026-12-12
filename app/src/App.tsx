@@ -27,7 +27,7 @@ import { ScreenInvite } from './screens/ScreenInvite';
 import { ScreenPhotoHelp } from './screens/ScreenPhotoHelp';
 import { ScreenConsent } from './screens/ScreenConsent';
 import { ScreenPrivacy } from './screens/ScreenPrivacy';
-import { ScreenConsentDoc } from './screens/ScreenConsentDoc';
+import { ScreenConsentDoc, ScreenTerms } from './screens/ScreenConsentDoc';
 import { ScreenSmileInviteNotice } from './screens/ScreenSmileInviteNotice';
 import { SmileReleaseNotice } from './components/SmileReleaseNotice';
 import { readSmileJobId } from './lib/smile-job-id';
@@ -64,6 +64,7 @@ const REGISTRY: Record<RouteId, () => JSX.Element> = {
   consent:         ScreenConsent,
   privacy:         ScreenPrivacy,
   consentdoc:      ScreenConsentDoc,
+  terms:           ScreenTerms,
 };
 
 function Root({ ready }: { ready: boolean }) {
@@ -71,7 +72,9 @@ function Root({ ready }: { ready: boolean }) {
   const { user } = useApp();
   const Screen = REGISTRY[route];
   const showSmile = route === 'smile-preview';
-  const toppingUpForSmile = route === 'pricing' && history.at(-2) === 'smile-preview';
+  const toppingUpForSmile = (route === 'pricing' && history.at(-2) === 'smile-preview') ||
+    (route === 'terms' && (history.at(-2) === 'smile-preview' ||
+      (history.at(-2) === 'pricing' && history.at(-3) === 'smile-preview')));
   return <>
     {(showSmile || toppingUpForSmile) && <div hidden={!showSmile}><SmilePreviewEntry active={showSmile} /></div>}
     {!showSmile && <Screen />}

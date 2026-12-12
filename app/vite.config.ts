@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { TERMS_TITLE, TERMS_SECTIONS } from './src/lib/terms';
 import {
   CONTACT_EMAIL,
   LEGAL_EDITION,
@@ -28,6 +29,11 @@ function legalPages(): Plugin {
     name: 'legal-pages',
     apply: 'build',
     generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'terms.html',
+        source: page(TERMS_TITLE, [{ title: TERMS_TITLE, sections: TERMS_SECTIONS }]),
+      });
       this.emitFile({
         type: 'asset',
         fileName: 'privacy.html',
@@ -79,6 +85,7 @@ function page(title: string, docs: { title: string; sections: PrivacySection[] }
 <body>
 <main>
 ${content}
+<nav><a href="/terms.html">Правила</a> · <a href="/privacy.html">Политика</a> · <a href="/consent.html">Согласия</a></nav>
 <footer>Редакция от ${esc(LEGAL_EDITION)}. Оператор: ${esc(OPERATOR)}. Контакт: ${esc(CONTACT_EMAIL)}.</footer>
 </main>
 </body>

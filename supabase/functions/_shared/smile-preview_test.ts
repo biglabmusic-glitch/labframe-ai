@@ -7,6 +7,14 @@ import {
   SMILE_BOTH_ARCH_TEETH, SMILE_FRONT_TEETH, SMILE_TEETH,
 } from './smile-preview.ts';
 
+Deno.test('smile instructions refuse contact details before sending to AI', () => {
+  for (const zenithInstruction of ['mail@example.org', '+7 (999) 111-22-33', 'https://example.org']) {
+    assertThrows(() => validateSmileSettings({ ...SETTINGS, zenithMode: 'allow', zenithInstruction }), SmileError);
+  }
+  const zenithInstruction = 'Для 11 и 21 выровнять контур на 0,5 мм';
+  assertEquals(validateSmileSettings({ ...SETTINGS, zenithMode: 'allow', zenithInstruction }).zenithInstruction, zenithInstruction);
+});
+
 const JOB = '12121212-1234-4123-8123-123456789abc';
 const SETTINGS: SmileSettings = {
   teeth: [11, 21], shades: { '11': 'BL1', '21': 'A1' },

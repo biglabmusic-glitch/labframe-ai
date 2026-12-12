@@ -57,7 +57,7 @@ interface AppContextValue extends AppState {
    */
   consentKnown: boolean;
   /** Зафиксировать согласие текущей версии политики на сервере. */
-  giveConsent: () => Promise<void>;
+  giveConsent: (personalData: boolean, crossBorder: boolean) => Promise<void>;
 }
 
 function storageKey(): string|null {
@@ -194,8 +194,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Согласие пишем на сервере: localStorage чистится вместе с кэшем и ничего
   // не подтверждает, а дата в базе — подтверждает.
-  const giveConsent = useCallback(async () => {
-    const { consentAt: at } = await api.giveConsent(PRIVACY_VERSION);
+  const giveConsent = useCallback(async (personalData: boolean, crossBorder: boolean) => {
+    const { consentAt: at } = await api.giveConsent(PRIVACY_VERSION, personalData, crossBorder);
     setConsentAt(at);
   }, []);
 
@@ -244,7 +244,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setConsentKnown(true);
             setBalanceKnown(true);
             setConsentAt(
-              me.user.consentAt && me.user.consentVersion === PRIVACY_VERSION
+              me.user.consentAt && (me.user.consentVersion === PRIVACY_VERSION ||
+                // Existing studio-only users keep their edition until smile access opens.
+                (!me.user.canSmilePreview && me.user.consentVersion === 2))
                 ? me.user.consentAt
                 : null,
             );

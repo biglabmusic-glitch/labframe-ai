@@ -271,6 +271,8 @@ export function smileErrorMessage(error: unknown): string {
     if (/decryption|encrypted_image/.test(error.code)) return 'Не удалось расшифровать результат. Проверьте статус примерки ещё раз.';
     if (error.code === 'processor_changed') return 'Сервис обработки изменился. Откройте примерку заново и проверьте условия перед согласием.';
     if (error.code === 'smile_update_required') return 'Новые режимы примерки ещё не включены на сервере. Попробуйте позже; фото не отправлено.';
+    if (error.code === 'bad_settings') return 'Проверьте настройки улыбки. Уберите из описания имена, контакты и ссылки.';
+    if (error.code === 'permission_required') return 'Откройте LabFrame заново и подтвердите обновлённые согласия до запуска примерки.';
     if (error.code === 'smile_price_changed') return 'Откройте LabFrame заново, чтобы загрузить актуальные условия примерки.';
     if (error.code === 'insufficient_generations') return 'Для примерки нужно 3 генерации. Пополните баланс.';
     if (error.code === 'job_processing' || error.status === 409) return 'Примерка ещё обрабатывается. Дождитесь завершения, затем удалите её.';

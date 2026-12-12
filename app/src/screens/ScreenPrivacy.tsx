@@ -12,7 +12,7 @@ import { PRIVACY_SECTIONS } from '../lib/privacy';
  * возможность перечитать её в любой момент, а не только при первом входе.
  */
 export function ScreenPrivacy() {
-  const { back } = useRouter();
+  const { back, push } = useRouter();
   useBackButton(back);
   useMainButton(null);
 
@@ -24,6 +24,8 @@ export function ScreenPrivacy() {
       />
 
       <div style={{ padding: '0 16px 24px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <button type="button" className="labframe-terms-link" onClick={() => push('terms')}>Правила использования LabFrame</button>
+        <button type="button" className="labframe-terms-link" onClick={() => push('consentdoc')}>Согласия на обработку и передачу данных</button>
         {PRIVACY_SECTIONS.map((s) => (
           <Card key={s.title} kind="dark" pad={14} radius={16}>
             <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 6 }}>{s.title}</div>

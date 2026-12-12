@@ -148,6 +148,8 @@ export function validateSmileSettings(value: unknown): SmileSettings {
   if (value.zenithInstruction !== undefined) {
     if (typeof value.zenithInstruction !== 'string' || value.zenithInstruction.length > 160 ||
       /[\u0000-\u001f\u007f]/.test(value.zenithInstruction)) throw new SmileError('bad_settings');
+    // Do not forward obvious contact details. This cannot detect all identifiers.
+    if (/@|https?:|www\.|(?:\d[\s()+-]*){7}/i.test(value.zenithInstruction)) throw new SmileError('bad_settings');
     if (value.zenithMode === 'allow') zenithInstruction = value.zenithInstruction.trim();
   }
   if (value.zenithMode === 'allow' && !zenithInstruction) throw new SmileError('bad_settings');

@@ -1,5 +1,6 @@
-// Отдельный закрытый пилот. Ни jobs, ни публичный results, ни отправка фото боту здесь не используются.
+// Изолированная обработка примерок. Ни jobs, ни публичный results, ни отправка фото боту здесь не используются.
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
+import { CURRENT_CONSENT_VERSION } from '../_shared/legal-consent.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 import { db } from '../_shared/db.ts';
 import {createFalSmileTask,pollFalSmileTask,smileProviderConfig} from '../_shared/smile-fal.ts';
@@ -276,7 +277,10 @@ async function resumeJob(paths: Paths, manifest: ActiveSmile): Promise<ActiveSmi
       id: manifest.providerId, apiKey: Deno.env.get('POLZA_API_KEY')!,
       baseUrl: Deno.env.get('POLZA_MEDIA_BASE_URL') || undefined, signal,
     });
-    if (task.status === 'done') await completeJob(paths, manifest, task.image, signal);
+    // Pending polls do not mutate storage. The next request reconciles any concurrent
+    // completion. Only freshly reconciled terminal jobs can return download links.
+    if (task.status !== 'done') return manifest;
+    await completeJob(paths, manifest, task.image, signal);
   } catch (error) {
     const code = safeSmileError(error).code;
     // Transient polling failures must never lose a paid task or create another one.
@@ -302,7 +306,9 @@ Deno.serve(async (req) => {
     const { data: bucket, error: bucketError } = await io(db.storage.getBucket(BUCKET));
     if (bucketError || !bucket || bucket.public !== false) throw new SmileError('private_storage_required', 503);
 
-    if(['prepare','generate'].includes(String(body.action)) && (!row?.consent_at || row.consent_version!==2))throw new SmileError('permission_required',403);
+    if ((body.action === 'prepare' || body.action === 'generate') && (!row?.consent_at || row.consent_version !== CURRENT_CONSENT_VERSION)) {
+      throw new SmileError('permission_required', 403);
+    }
     if (body.action === 'prepare') {
       if (body.consent !== true) throw new SmileError('permission_required');
       if (paidRelease && body.confirmedCost !== SMILE_GENERATION_COST) throw new SmileError('smile_price_changed', 409);

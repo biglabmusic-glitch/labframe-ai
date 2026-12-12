@@ -420,10 +420,10 @@ export const api = {
     });
   },
   /** Зафиксировать согласие с политикой обработки персональных данных. */
-  async giveConsent(version: number): Promise<{ consentAt: string }> {
+  async giveConsent(version: number, personalData: boolean, crossBorder: boolean): Promise<{ consentAt: string }> {
     return request<{ consentAt: string }>('/consent', {
       method: 'POST',
-      body: JSON.stringify({ version }),
+      body: JSON.stringify({ version, personalData, crossBorder }),
     });
   },
   /** История покупок: кто, что и когда купил. */

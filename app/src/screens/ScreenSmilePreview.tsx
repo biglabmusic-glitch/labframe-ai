@@ -107,6 +107,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   const [photoProgress, setPhotoProgress] = useState(0);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [finishing, setFinishing] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
   const [processingStage, setProcessingStage] = useState<'submitting' | 'processing'>('submitting');
   const [photoKind, setPhotoKind] = useState<'portrait' | 'cropped'>('portrait');
   const [manualBoundary, setManualBoundary] = useState<SmileCropPoint[] | null>(null);
@@ -149,13 +150,14 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
   const needsBalance = smileCost !== undefined && user.credits < smileCost;
   const busy = phase === 'uploading' || phase === 'processing';
   const editing = phase === 'editing';
-  const canGenerate = allowed && Boolean(user.canSmilePreview) && !needsBalance && editing && !normalizing && !deleting && cropState === 'ready' &&
+  const contactInInstruction = zenithMode === 'allow' && /@|https?:|www\.|(?:\d[\s()+-]*){7}/i.test(zenithInstruction);
+  const canGenerate = !contactInInstruction && allowed && Boolean(user.canSmilePreview) && !needsBalance && editing && !normalizing && !deleting && cropState === 'ready' &&
     Boolean(photo && crop && consent) && (zenithMode === 'preserve' || Boolean(zenithInstruction.trim()));
   let validDraft = false;
   if (photo && boundaryDraft && photoKind === 'cropped') {
     try { locateManualSmileCrop(photo.width, photo.height, boundaryDraft); validDraft = true; } catch { /* editor displays guidance */ }
   }
-  const canContinue = !cameraOpen && !normalizing && !deleting && (formStep === 0 ? Boolean(photo && cropState !== 'loading' && ((crop && cropState === 'ready') || validDraft)) :
+  const canContinue = !contactInInstruction && !cameraOpen && !normalizing && !deleting && (formStep === 0 ? Boolean(photo && cropState !== 'loading' && ((crop && cropState === 'ready') || validDraft)) :
     formStep === 1 ? zenithMode === 'preserve' || Boolean(zenithInstruction.trim()) : true);
   const goBack = useCallback(() => {
     if (cameraOpen) setCameraOpen(false);
@@ -197,6 +199,22 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
     window.scrollTo({ top: 0, behavior: 'auto' });
     stepHeading.current?.focus({ preventScroll: true });
   }, [formStep, editing, phase, active]);
+
+  useEffect(() => {
+    if (!active || !allowed || !editing || photoKind !== 'portrait') return;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    if (connection?.saveData) return;
+    // The SDK retries on actual selection if an opportunistic warmup failed.
+    void import('../lib/smile-crop').then((m) => m.warmSmileDetector()).catch(() => {});
+  }, [active, allowed, editing, photoKind]);
+
+  useEffect(() => {
+    if (!busy) return;
+    const start = Date.now();
+    setElapsed(0);
+    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [busy]);
 
   useEffect(() => () => { if (photo) URL.revokeObjectURL(photo.url); }, [photo]);
   useEffect(() => () => { if (cropPreviewUrl) URL.revokeObjectURL(cropPreviewUrl); }, [cropPreviewUrl]);
@@ -256,9 +274,11 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
     const deadline = Date.now() + POLL_LIMIT_MS;
     let wake: ReturnType<typeof setTimeout> | undefined;
     let stopWait: (() => void) | undefined;
-    const wait = () => new Promise<void>((resolve) => { stopWait = resolve; wake = setTimeout(resolve, 4000); });
+    const wait = (ms: number) => new Promise<void>((resolve) => { stopWait = resolve; wake = setTimeout(resolve, ms); });
     void (async () => {
       while (!controller.signal.aborted && Date.now() < deadline) {
+        const checkedAt = Date.now();
+        let delay = 4000;
         try {
           const result = await getSmileJobStatus(jobId, controller.signal);
           if (controller.signal.aborted) return;
@@ -294,6 +314,8 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             setError('Сервис обработки не ответил вовремя. Примерка сохранена — проверьте её статус позже. Повторно отправлять фото не нужно.');
             setPhase('pending'); return;
           }
+          // Account for time spent waiting on the network. Never overlap requests.
+          delay = Math.max(750, 3500 - (Date.now() - checkedAt));
           setProcessingStage(result.stage === 'submitting' ? 'submitting' : 'processing');
           setError('');
         } catch (err) {
@@ -311,7 +333,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
           }
           setError('Связь с сервером прервалась. Продолжаем проверять эту же примерку.');
         }
-        await wait();
+        await wait(delay);
       }
       if (!controller.signal.aborted) {
         setError('Примерка ещё не подтвердила готовность. Проверьте её статус — новый запуск не нужен.');
@@ -495,7 +517,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
 
   return <Screen>
     <div className="smile-page">
-      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{priceLabel || 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
+      <div className="smile-topline"><button type="button" className="smile-back" onClick={goBack}><span aria-hidden="true">←</span>{editing && formStep > 0 ? 'Назад' : 'В студию'}</button><span className="smile-pilot">{priceLabel ? `1 примерка = ${priceLabel}` : 'ДЕМО · ПО ПРИГЛАШЕНИЮ'}</span></div>
       {allowed && editing && <div className="smile-wizard-step"><StepBadge n={formStep + 1} total={FORM_STEPS.length} /></div>}
       {phase !== 'done' && <header className="smile-hero">
         <span className="smile-eyebrow mono">LABFRAME · SMILE STUDIO</span>
@@ -515,8 +537,8 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
             label={phase === 'uploading' ? 'Загрузка' : finishing ? 'Сохранение' : processingStage === 'submitting' ? 'Запуск AI' : 'Обработка AI'} stages={PROGRESS_STAGES}
             activeStage={phase === 'uploading' ? 0 : finishing ? 2 : 1} />
           <h2>{phase === 'uploading' ? 'Загружаем фрагмент улыбки' : finishing ? 'Сохраняем готовую улыбку' : processingStage === 'submitting' ? 'Передаём запрос в AI' : 'Создаём вариант улыбки'}</h2>
-          <p>{phase === 'uploading' ? 'Шифруем и загружаем только область рта. Полное фото остаётся на устройстве.' : finishing ? 'Получаем результат и вклеиваем его в исходное фото на этом устройстве.' : 'AI обрабатывает фрагмент улыбки. Процент показывает текущий этап работы.'}</p>
-          <p className="smile-hint">{phase === 'processing' ? 'Проверяем готовность той же задачи без повторного запуска.' : 'Параметры отправляются один раз.'}</p>
+          <p>{phase === 'uploading' ? 'Шифруем и загружаем только область рта. Полное фото остаётся на устройстве.' : finishing ? 'Получаем результат и вклеиваем его в исходное фото на этом устройстве.' : 'На создание улыбки может уйти больше минуты. Проверяем готовность автоматически.'}</p>
+          <p className="smile-hint">Прошло {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} · {phase === 'processing' ? 'Повторно запускать не нужно' : 'Готовим файлы'}</p>
         </div>}
 
         {(phase === 'pending' || phase === 'prepared' || phase === 'failed') && <div className="smile-status"><h2>{phase === 'failed' ? 'Примерка не завершилась' : phase === 'prepared' ? 'Загрузка не завершена' : 'Проверим текущую примерку'}</h2><p>Задача сохранена. Если исходник доступен в браузере этого устройства, результат будет вклеен в полное фото.</p><div className="smile-actions">
@@ -605,7 +627,7 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               <details className="smile-details"><summary>Дополнительные настройки</summary>
                 <h3>Детализация</h3><div className="smile-segmented" role="group" aria-label="Детализация генерации"><button type="button" className={imageResolution === '1K' ? 'is-selected' : ''} aria-pressed={imageResolution === '1K'} onClick={() => { setConsent(false); setImageResolution('1K'); }}>1K</button><button type="button" className={imageResolution === '2K' ? 'is-selected' : ''} aria-pressed={imageResolution === '2K'} onClick={() => { setConsent(false); setImageResolution('2K'); }}>2K</button></div>
                 <h3>Десневые зениты</h3><div className="smile-segmented" role="group" aria-label="Коррекция десневых зенитов"><button type="button" className={zenithMode === 'preserve' ? 'is-selected' : ''} aria-pressed={zenithMode === 'preserve'} onClick={() => { setConsent(false); setZenithMode('preserve'); }}>Сохранить</button><button type="button" className={zenithMode === 'allow' ? 'is-selected' : ''} aria-pressed={zenithMode === 'allow'} onClick={() => { setConsent(false); setZenithMode('allow'); }}>Разрешить коррекцию</button></div>
-                {zenithMode === 'allow' && <label className="smile-instruction">Точное указание для области улыбки<textarea maxLength={160} rows={3} value={zenithInstruction} onChange={(event) => { setConsent(false); setZenithInstruction(event.target.value); }} placeholder="Опишите требуемое изменение десневого контура" required /><span className="smile-micro">{zenithInstruction.length} / 160</span></label>}
+                {zenithMode === 'allow' && <label className="smile-instruction">Точное указание для области улыбки<textarea maxLength={160} rows={3} value={zenithInstruction} onChange={(event) => { setConsent(false); setZenithInstruction(event.target.value); }} placeholder="Опишите только изменение контура. Без имён и диагнозов" required /><span className="smile-micro">{contactInInstruction ? 'Уберите телефон, адрес или ссылку из описания.' : `${zenithInstruction.length} / 160`}</span></label>}
               </details>
             </FormSection>
           </>}
@@ -615,11 +637,12 @@ export function ScreenSmilePreview({ active = true }: { active?: boolean } = {})
               <QualityHints hints={crop?.qualityHints} />
               <div className="smile-summary"><span>Режим</span><strong>{MODES.find((option) => option.id === mode)?.label}</strong><span>Челюсти</span><strong>Верхняя и нижняя · только видимые зубы</strong><span>Цвет</span><strong>{shade}</strong><span>Форма</span><strong>{SHAPES.find((option) => option.id === shape)?.label}</strong></div>
               <details className="smile-details smile-privacy"><summary>На сервер — только область рта</summary><p>Для возврата к задаче исходник сохраняется только в браузере этого устройства. Он доступен для вклейки 24 часа; после этого очищается при следующем обращении к примерке. Удаление примерки очищает его сразу.</p><p>Фрагмент и результат хранятся в LabFrame зашифрованными. Внешний AI видит фрагмент; он может оставаться узнаваемым. {user.smileProvider === 'fal' ? 'Обработка — fal.ai.' : 'Обработка — Polza.ai.'} У внешнего сервиса свои условия хранения и удаления.</p></details>
-              <label className="smile-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>У меня есть разрешение использовать это фото и передать показанный фрагмент улыбки внешнему AI.</span></label>
+              <button type="button" className="labframe-terms-link" onClick={() => push('terms')}>Правила примерки и списания</button>
+              <label className="smile-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>У меня есть право использовать фото и передать этот фрагмент внешнему AI за рубежом. Для чужого фото я получил письменное согласие человека. В кадре и описании нет имён, контактов и медицинских записей.</span></label>
               {priceLabel ? <div className="smile-checkout">
-                <div><span>Стоимость примерки</span><strong>{priceLabel}</strong></div>
+                <div><span>1 примерка улыбки</span><strong>= {priceLabel}</strong></div>
                 <div><span>На балансе</span><strong>{user.credits} {pluralGenerations(user.credits)}</strong></div>
-                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : `Загрузка фото бесплатна. При запуске зарезервируем ${priceLabel}. Если обработка не удастся, вернём их на баланс.`}</p>
+                <p>{needsBalance ? 'Пополните баланс, чтобы запустить примерку.' : `Загрузка и скачивание бесплатны. При запуске зарезервируем ${priceLabel} с общего баланса LabFrame. Спишем за готовую примерку. При ошибке вернём резерв.`}</p>
               </div> : <p className="smile-cost-note">В закрытом тесте примерки не списываются с вашего баланса генераций.</p>}
               {cropState !== 'ready' && <p className="smile-micro" role="status">Вернитесь на шаг «Фото улыбки» и подготовьте область рта.</p>}
               {cropState === 'ready' && !consent && <p className="smile-micro">Для запуска отметьте согласие на обработку фото.</p>}

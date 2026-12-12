@@ -20,7 +20,7 @@ Deno.test('the release updates Prodamus copy without altering the package or exp
             const product = gift ? '50 генераций LabFrame AI в подарок' : '50 генераций LabFrame AI';
             const params = new URL(link.url).searchParams;
             const mention = released || (pilot && invited && !gift);
-            assertEquals(params.get('products[0][name]'), mention ? product + ' — фото работ и примерка улыбки (3 генерации)' : product);
+            assertEquals(params.get('products[0][name]'), mention ? product + ' — фото работ и примерки. 1 примерка улыбки = 3 генерации' : product);
             assertEquals(params.get('products[0][price]'), '1500');
             assertEquals(link.credits, 50);
             assertEquals(link.orderId.startsWith(gift ? 'lfg-' : 'lf-'), true);

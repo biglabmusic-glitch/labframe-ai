@@ -59,7 +59,7 @@ export function ScreenConsent() {
       if (!ready || busy) return;
       setBusy(true);
       setErr('');
-      giveConsent()
+      giveConsent(pd, crossBorder)
         .then(() => {
           if (getStartParam().startsWith('smile_') && user.canSmilePreview) {
             reset('smile-preview');
@@ -77,7 +77,9 @@ export function ScreenConsent() {
     <Screen>
       <ScreenIntro
         title="Пара слов о данных"
-        sub="Сервис обрабатывает ваши данные и фотографии работ. Нужны два согласия — каждое отдельно."
+        sub={user.canSmilePreview
+          ? 'В документах для примерки описано, какая часть фото уходит внешнему AI и как удалить результат. Прочитайте и подтвердите каждое согласие отдельно.'
+          : 'Для обработки фотографий работ нужны два согласия. Прочитайте и подтвердите каждое отдельно.'}
       />
 
       <div style={{ padding: '0 16px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -110,6 +112,9 @@ export function ScreenConsent() {
           Политика обработки персональных данных
         </div>
 
+        <button type="button" onClick={() => push('terms')} style={{ background: 'none', border: 0, padding: '4px 2px', textAlign: 'left', fontSize: 13, color: 'var(--c-accent)', textDecoration: 'underline' }}>
+          Правила использования LabFrame
+        </button>
         {err ? (
           <div style={{ fontSize: 12.5, color: '#F4B19A' }}>
             Не удалось сохранить согласие: {err}
@@ -136,6 +141,10 @@ function ConsentCheck({
   return (
     <Card kind="dark" pad={14} radius={16}>
       <div
+        role="checkbox" aria-checked={checked} tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); onToggle(); }
+        }}
         onClick={onToggle}
         style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer' }}
       >

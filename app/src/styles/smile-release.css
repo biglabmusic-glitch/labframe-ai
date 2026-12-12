@@ -1,3 +1,8 @@
+.labframe-terms-link {
+  display: block; padding: 10px 16px; margin: 0 auto 12px; border: 0; background: none;
+  color: var(--c-accent); font: inherit; font-size: 13px; text-decoration: underline;
+  text-underline-offset: 3px; cursor: pointer;
+}
 .smile-release-dialog {
   position: fixed;
   inset: auto 0 0;
@@ -22,11 +27,11 @@
 .smile-release-dialog h2 { margin: 0; font-size: clamp(28px, 8vw, 36px); line-height: 1.08; letter-spacing: -.035em; }
 #smile-release-description { margin: 12px 0 22px; font-size: 14px; line-height: 1.55; color: #c4ccdc; }
 .smile-release-price {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: grid; gap: 6px; line-height: 1.45; text-align: center;
   margin-bottom: 16px; padding: 12px 14px; border: 1px solid #3a4960; border-radius: 14px;
   background: var(--c-bg-2); font-size: 13px;
 }
-.smile-release-price strong { color: var(--c-accent); white-space: nowrap; }
+.smile-release-price strong { color: var(--c-accent); font-size: 16px; text-wrap: balance; }
 .smile-release-action, .smile-release-dismiss {
   width: 100%; min-height: 46px; border-radius: 14px; font: inherit; font-size: 14px; font-weight: 650;
 }
