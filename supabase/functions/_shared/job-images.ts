@@ -77,9 +77,15 @@ export async function advanceJobImage(
   if (!attempt || attempt.status === 'failed') {
     if (attempt && attempt.attempt_no >= 2) throw new Error('image_providers_unavailable');
     const forced = testProvider ? imageRoute(testProvider) : null;
-    const routes = (testProvider ? forced ? [forced] : [] : imageRoutes()).filter((route) =>
-      !attempt || route.provider !== attempt.provider
-    );
+    const configured = testProvider ? forced ? [forced] : [] : imageRoutes();
+    // Prefer the existing Replicate Flux route for ordinary studio photos.
+    // Keep provider health and configured fallback behavior; do not re-submit
+    // an attempt with unknown acceptance.
+    const preferred = configured.find((route) => route.provider === 'replicate-flux');
+    const ordered = !testProvider && preferred
+      ? [preferred, ...configured.filter((route) => route !== preferred)]
+      : configured;
+    const routes = ordered.filter((route) => !attempt || route.provider !== attempt.provider);
     const { data: providers, error: healthError } = await db.from('ai_provider_health').select(
       'provider,open_until',
     );
