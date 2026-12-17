@@ -8,7 +8,8 @@ import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { db } from '../_shared/db.ts';
 import { sendMessage } from '../_shared/telegram.ts';
 import { providerFinance, snapshotProviderBalance } from '../_shared/balance.ts';
-import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
+import { PaymentLinkError } from '../_shared/payment-link.ts';
+import { issuePaymentLink, REQUEST_KEY } from '../_shared/payment-orders.ts';
 import { STEP_GOALS, STEP_LABELS, type StepId } from '../_shared/funnel.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 import { smileAccess } from '../_shared/smile-release.ts';
@@ -37,6 +38,7 @@ interface AdminBody {
   credits?: number;
   /** За что начислили — пишется в журнал. */
   reason?: string;
+  requestKey?: string;
   message?: string;
   banned?: boolean;
   isAdmin?: boolean;
@@ -626,34 +628,27 @@ async function listUsers(search: string, limit: number, offset = 0) {
 
 // ─── actions ───────────────────────────────────────────────────────────────
 
-/**
- * Ручное начисление: призы, компенсации, оплата мимо платёжки.
- *
- * Атомарно (add_credits), а не «прочитать и записать»: иначе генерация,
- * списанная между чтением и записью, возвращалась бы человеку даром.
- * И каждое начисление пишется в журнал — при аудите 30.09.2026 у троих
- * нашёлся баланс без покупок, и отличить приз конкурса от взлома было нечем.
- */
+// A lost response can be retried only with the same operation key.
+// The ledger row and the balance update commit together.
 async function handleGrantCredits(body: AdminBody, adminId: number) {
-  if (!body.userId || !body.credits || body.credits < 1) {
+  if (!body.userId || !Number.isSafeInteger(body.userId) || body.userId < 1 ||
+      !body.credits || !Number.isSafeInteger(body.credits) || body.credits < 1 || body.credits > 2147483647 ||
+      (body.reason !== undefined && typeof body.reason !== 'string') ||
+      typeof body.requestKey !== 'string' || !REQUEST_KEY.test(body.requestKey)) {
     return jsonResponse({ error: 'bad_input' }, { status: 400 });
   }
-  const { data: next, error } = await db.rpc('add_credits', {
-    p_user_id: body.userId,
-    p_delta: body.credits,
+  const { data, error } = await db.rpc('grant_credits_once', {
+    p_admin_id: adminId, p_user_id: body.userId, p_delta: body.credits,
+    p_reason: body.reason?.trim().slice(0, 200) || null, p_request_key: body.requestKey,
   });
-  if (error) return jsonResponse({ error: error.message }, { status: 500 });
-  if (next === null) return jsonResponse({ error: 'user_not_found' }, { status: 404 });
-
-  const { error: logErr } = await db.from('credit_grants').insert({
-    user_id: body.userId,
-    admin_id: adminId,
-    delta: body.credits,
-    reason: body.reason?.trim().slice(0, 200) || null,
-  });
-  if (logErr) console.error('журнал начислений не записался:', logErr.message);
-
-  return jsonResponse({ ok: true, credits: next });
+  if (error || typeof data?.credits !== 'number') {
+    const code = error?.message;
+    if (code === 'user_not_found') return jsonResponse({ error: code }, { status: 404 });
+    if (code === 'idempotency_conflict') return jsonResponse({ error: code }, { status: 409 });
+    if (code === 'bad_input') return jsonResponse({ error: code }, { status: 400 });
+    return jsonResponse({ error: 'grant_unavailable' }, { status: 503 });
+  }
+  return jsonResponse({ ok: true, credits: data.credits, duplicate: data.duplicate });
 }
 
 /** Последние ручные начисления человеку — для карточки в админке. */
@@ -788,12 +783,14 @@ async function handlePaymentLink(body: AdminBody) {
     return jsonResponse({ error: 'userId required' }, { status: 400 });
   }
 
-  const { data: user } = await db
+  const { data: user, error } = await db
     .from('users').select('id,username,banned,is_admin,smile_tester').eq('id', body.userId).maybeSingle();
+  if (error) return jsonResponse({ error: 'profile_unavailable' }, { status: 503 });
   if (!user) return jsonResponse({ error: 'user_not_found' }, { status: 404 });
+  if (user.banned) return jsonResponse({ error: 'banned' }, { status: 403 });
 
   try {
-    const link = buildPaymentLink(
+    const link = await issuePaymentLink(
       body.userId,
       body.packageId ?? '',
       `@${user.username ?? user.id}`,

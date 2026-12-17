@@ -8,6 +8,8 @@ import { useRouter } from '../router/Router';
 import { api, type AdminGrant, type AdminPayment, type AdminSmileInvite, type AdminStats, type AdminUser, type CreatedSmileInvite } from '../api/client';
 import { WebApp } from '../telegram/webapp';
 import { createAdminRequestCache, type AdminRequestCache } from '../lib/admin-request-cache';
+import { grantIntent } from '../lib/checkout';
+import { useApp } from '../state/AppContext';
 
 type Tab = 'dashboard' | 'money' | 'users' | 'smile';
 const ADMIN_TABS: Array<{ id: Tab; label: string }> = [
@@ -763,6 +765,8 @@ function UsersTab() {
 }
 
 function UserActions({ user, onClose, onChanged }: { user: AdminUser; onClose: () => void; onChanged: () => void }) {
+  const { user: admin } = useApp();
+  const acting = useRef(false);
   const [credits, setCredits] = useState('10');
   const [reason, setReason] = useState('');
   const [grants, setGrants] = useState<AdminGrant[] | null>(null);
@@ -781,10 +785,23 @@ function UserActions({ user, onClose, onChanged }: { user: AdminUser; onClose: (
   const [err, setErr] = useState<string | null>(null);
 
   const wrap = async (label: string, fn: () => Promise<unknown>) => {
+    if (acting.current) return;
+    acting.current = true;
     setBusy(label); setErr(null);
     try { await fn(); onChanged(); }
-    catch (e) { setErr(e instanceof Error ? e.message : 'error'); }
-    finally { setBusy(null); }
+    catch (e) {
+      setErr(label === 'credits' ? 'Начисление не подтверждено. Проверьте журнал. При повторе оставьте прежнюю сумму и причину.'
+        : label === 'msg' ? 'Доставка не подтверждена. Проверьте переписку перед повторной отправкой.'
+        : e instanceof Error ? e.message : 'error');
+    }
+    finally { acting.current = false; setBusy(null); }
+  };
+
+  const grant = async () => {
+    if (!admin.telegramId) throw new Error('session');
+    const intent = await grantIntent(admin.telegramId, user.id, Number(credits), reason);
+    await api.adminGrantCredits(user.id, Number(credits), reason.trim(), intent.key);
+    intent.complete();
   };
 
   return (
@@ -860,8 +877,8 @@ function UserActions({ user, onClose, onChanged }: { user: AdminUser; onClose: (
         />
         <ActionBtn
           label={busy === 'credits' ? '⏳ выдаём…' : `+${credits || 0} на баланс`}
-          onClick={() => wrap('credits', () => api.adminGrantCredits(user.id, Number(credits) || 0, reason))}
-          disabled={busy !== null || !credits || Number(credits) < 1}
+          onClick={() => wrap('credits', grant)}
+          disabled={busy !== null || !Number.isSafeInteger(Number(credits)) || Number(credits) < 1}
         />
         {grants && grants.length > 0 && (
           <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--c-on-dark-3)', lineHeight: 1.5 }}>

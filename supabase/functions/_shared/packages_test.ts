@@ -38,6 +38,9 @@ Deno.test('сверка суммы: принимает точную цену, о
   assertEquals(amountMatches(p50, '1499.99'), false);
   assertEquals(amountMatches(p50, 'abc'), false);
   assertEquals(amountMatches(p50, ''), false);
+  for (const bad of ['1500.001', '1499.999', '15e2', ' 1500', '1500.', '0x5dc']) {
+    assertEquals(amountMatches(p50, bad), false);
+  }
 });
 
 Deno.test('прайс совпадает с фронтом (app/src/lib/plans.ts)', async () => {
@@ -67,7 +70,7 @@ Deno.test('подарочный заказ отличается префиксо
 
 Deno.test('код подарка: читаемый алфавит и устойчивый разбор', () => {
   const code = generateGiftCode();
-  assertMatch(code, /^DAR-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
+  assertMatch(code, /^DAR-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{16}$/);
 
   // Человек может прислать код как угодно — приводим к одному виду.
   assertEquals(normalizeGiftCode(' dar-ab12cd '), 'DAR-AB12CD');

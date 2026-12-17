@@ -66,7 +66,7 @@ function fetchWithRetry(url: string, init: RequestInit, retries = 2): Promise<Re
   return receiveWithRetry(url, init, retries, async response => response);
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, bodyRetries?: number): Promise<T> {
   if (!API_BASE) throw new Error('VITE_API_BASE_URL is not set');
   const options = {
     ...init,
@@ -77,11 +77,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init?.headers,
     },
   };
-  // Заголовки могут прийти, а тело зависнуть. Повтор чтения безопасен только для
-  // статуса и создания с тем же requestKey. HTTP-ошибки возвращаем без повтора.
+  // Keep the deadline until the JSON body arrives. Only reads and writes with
+  // a stable idempotency key may opt into retries. Never replay HTTP errors.
   const url = `${API_BASE}${path}`;
-  if (path === '/create-job' || path.startsWith('/get-job?')) {
-    const result = await receiveWithRetry(url, options, 2, async response => {
+  if (bodyRetries !== undefined || path === '/create-job' || path.startsWith('/get-job?')) {
+    const result = await receiveWithRetry(url, options, bodyRetries ?? 2, async response => {
       if (!response.ok) {
         const detail = await response.json().catch(() => null);
         const code = detail?.code ? `/${detail.code}` : '';
@@ -392,9 +392,9 @@ export const api = {
     return request<JobResult>(`/get-job?id=${encodeURIComponent(id)}`, { signal });
   },
 
-  async me(): Promise<MeResponse | null> {
+  async me(signal?: AbortSignal): Promise<MeResponse | null> {
     if (!API_BASE) return null;
-    return request<MeResponse>('/me');
+    return request<MeResponse>('/me', { signal, cache: 'no-store' }, 2);
   },
 
   async saveBrand(input: SaveBrandInput): Promise<{ ok: true }> {
@@ -467,11 +467,13 @@ export const api = {
       body: JSON.stringify({ action: 'users', search, offset }),
     });
   },
-  async adminGrantCredits(userId: number, credits: number, reason?: string): Promise<{ ok: true; credits: number }> {
-    return request<{ ok: true; credits: number }>('/admin', {
+  async adminGrantCredits(userId: number, credits: number, reason: string, requestKey: string): Promise<{ ok: true; credits: number }> {
+    const grant = await request<{ ok: true; credits: number }>('/admin', {
       method: 'POST',
-      body: JSON.stringify({ action: 'grant-credits', userId, credits, reason }),
-    });
+      body: JSON.stringify({ action: 'grant-credits', userId, credits, reason, requestKey }),
+    }, 0);
+    if (grant?.ok !== true || !Number.isSafeInteger(grant.credits)) throw new Error('grant_unconfirmed');
+    return grant;
   },
   /** Журнал ручных начислений человеку. */
   async adminGrants(userId: number): Promise<{ grants: AdminGrant[] }> {
@@ -484,7 +486,7 @@ export const api = {
     return request<{ ok: true }>('/admin', {
       method: 'POST',
       body: JSON.stringify({ action: 'send-message', userId, message }),
-    });
+    }, 0);
   },
   /** Бот пришлёт админу в чат кнопку, открывающую профиль человека по id. */
   async adminProfileLink(userId: number): Promise<{ ok: true; restricted: boolean }> {
@@ -599,18 +601,29 @@ export interface PaymentLink {
   orderId: string;
   credits: number;
   priceRub: number;
+  paid?: boolean;
+  review?: boolean;
+  giftClaimed?: boolean;
 }
 
-/**
- * Ссылка на оплату пакета. Всё существенное решает бэкенд: и цену, и то, кому
- * потом начислять — фронт передаёт только id пакета. Подменить сумму, правя
- * запрос, бесполезно: payment-webhook сверяет её с серверным прайсом.
- */
-export function createPaymentLink(packageId: string, gift = false): Promise<PaymentLink> {
+export interface PaymentStatus extends Omit<PaymentLink, 'url'> {
+  packageId: string;
+  gift: boolean;
+  paid: boolean;
+}
+
+export function createPaymentLink(packageId: string, gift: boolean, requestKey: string, signal?: AbortSignal): Promise<PaymentLink> {
   return request<PaymentLink>('/payment-link', {
     method: 'POST',
-    body: JSON.stringify({ packageId, gift }),
-  });
+    body: JSON.stringify({ packageId, gift, requestKey }),
+    signal,
+  }, 1);
+}
+
+export function getPaymentStatus(orderId: string, signal?: AbortSignal): Promise<PaymentStatus> {
+  return request<PaymentStatus>(`/payment-link?orderId=${encodeURIComponent(orderId)}`, {
+    signal, cache: 'no-store',
+  }, 0);
 }
 
 /** Возвращает true, если бэкенд сконфигурирован (есть VITE_API_BASE_URL). */

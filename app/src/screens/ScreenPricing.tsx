@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Screen } from '../components/Screen';
 import { ScreenIntro } from '../components/ScreenIntro';
 import { IconCheck } from '../components/primitives/icons';
@@ -6,100 +6,212 @@ import { useMainButton } from '../telegram/useMainButton';
 import { useBackButton } from '../telegram/useBackButton';
 import { useRouter } from '../router/Router';
 import { WebApp } from '../telegram/webapp';
-import { BOT_TG, PACKAGES, buyLink, giftLink, pluralGenerations } from '../lib/plans';
-import { api, createPaymentLink } from '../api/client';
+import { BOT_TG, PACKAGES, pluralGenerations } from '../lib/plans';
+import { createPaymentLink, getPaymentStatus, isBackendReady, type PaymentLink, type PaymentStatus } from '../api/client';
+import { rememberCheckout, resumeCheckout, validateOrder, type Checkout } from '../lib/checkout';
+import { newRequestKey } from '../lib/job-request';
 import { PromoCodeField } from '../components/PromoCodeField';
 import { useApp } from '../state/AppContext';
+import { SUPPORT_URL } from '../constants';
 import '../styles/smile-release.css';
 
-/**
- * Покупка пакета генераций. Кнопка запрашивает у бэкенда ссылку Продамуса и
- * открывает её сразу — покупателю не нужно никуда переходить. После оплаты
- * вебхук начисляет генерации сам, владелец в сделке не участвует.
- *
- * Про правила Telegram: внутри мини-аппов он разрешает продавать цифровые
- * товары только за Stars, и раньше кнопка уводила в чат с ботом именно поэтому.
- * Прямая ссылка быстрее, но это сознательное отступление от правила. Путь через
- * бота никуда не делся и остаётся запасным — если бэкенд не ответит, уходим туда.
- */
-export function ScreenPricing() {
-  const [selected, setSelected] = useState<string>('p50');
-  const { back, push } = useRouter();
-  const { user, setUser } = useApp();
-  const smileCost = user.smileGenerationCost;
-  const sel = PACKAGES.find((p) => p.id === selected)!;
-  const canBuy = BOT_TG !== '';
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [paymentBalance, setPaymentBalance] = useState<number | null>(null);
-  // Подарок — тот же пакет и та же оплата, разница только в том, кому достанутся
-  // генерации: себе на баланс или в код, который человек перешлёт другому.
-  const [gift, setGift] = useState(false);
+const openGifts = () => WebApp.openTelegramLink(`https://t.me/${BOT_TG.replace(/^@/, '')}?start=gifts`);
 
-  useEffect(() => { window.scrollTo({ top: 0, behavior: 'auto' }); }, []);
+export function ScreenPricing() {
+  const { user } = useApp();
+  return <Pricing key={user.telegramId} owner={user.telegramId ?? 0} />;
+}
+
+function Pricing({ owner }: { owner: number }) {
+  const { back, push } = useRouter();
+  const { user, refreshBalance } = useApp();
+  const [order, setOrder] = useState(() => resumeCheckout(owner));
+  const [selected, setSelected] = useState(order?.packageId ?? 'p50');
+  const [gift, setGift] = useState(order?.gift ?? false);
+  const [phase, setPhase] = useState<'waiting' | 'review' | 'paid' | 'claimed'>('waiting');
+  const [busy, setBusy] = useState<'open' | 'check' | null>(null);
+  const [error, setError] = useState('');
+  const [balance, setBalance] = useState<'checking' | 'confirmed' | 'stale'>('checking');
+  const active = useRef<AbortController | null>(null);
+  const smileCost = user.smileGenerationCost;
+  const sel = PACKAGES.find(p => p.id === selected)!;
+  const canBuy = Boolean(owner && isBackendReady());
+  const paid = phase === 'paid' || phase === 'claimed';
 
   useEffect(() => {
-    if (!smileCost || paymentBalance === null) return;
-    let active = true;
-    let latest = 0;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    // The checkout can return before the Prodamus notification reaches the server.
-    const refresh = async (remaining: number) => {
-      clearTimeout(retry);
-      if (document.hidden) return;
-      const request = ++latest;
-      const profile = await api.me().catch(() => null);
-      if (!active || request !== latest) return;
-      if (profile?.user && profile.user.telegramId === user.telegramId) {
-        setUser({ credits: profile.user.credits });
-        if (profile.user.credits > paymentBalance) {
-          setPaymentBalance(null);
-          return;
-        }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    return () => { active.current?.abort(); active.current = null; };
+  }, []);
+
+  const reloadBalance = useCallback(() => {
+    setBalance('checking');
+    void refreshBalance().then(ok => setBalance(ok ? 'confirmed' : 'stale'));
+  }, [refreshBalance]);
+
+  // The callback's result controls this order only. Never infer payment from
+  // a balance change: other purchases, refunds and gifts can arrive anytime.
+  const reconcile = useCallback((intent: Checkout, result: PaymentStatus | PaymentLink) => {
+    validateOrder(intent, result);
+    if (result.review) {
+      setPhase('review');
+      return true;
+    }
+    if (result.paid !== true) return false;
+    setPhase(result.giftClaimed ? 'claimed' : 'paid');
+    rememberCheckout(owner, null);
+    if (!intent.gift) reloadBalance();
+    return true;
+  }, [owner, reloadBalance]);
+
+  const check = useCallback(async (intent: Checkout, manual = false) => {
+    if (!intent.orderId || active.current || document.hidden) return;
+    const controller = new AbortController();
+    active.current = controller;
+    if (manual) setBusy('check');
+    try {
+      const status = await getPaymentStatus(intent.orderId, controller.signal);
+      if (controller.signal.aborted) return;
+      if (status.gift !== intent.gift || status.packageId !== intent.packageId ||
+          typeof status.paid !== 'boolean') throw new Error('order_mismatch');
+      const settled = reconcile(intent, status);
+      setError('');
+      return settled;
+    } catch {
+      if (!controller.signal.aborted) setError('Не удалось проверить заказ. Если деньги списаны, не платите повторно.');
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setBusy(null);
       }
-      if (remaining > 0) retry = setTimeout(() => void refresh(remaining - 1), 3000);
+    }
+  }, [reconcile]);
+
+  useEffect(() => {
+    if (!order?.orderId || phase !== 'waiting') return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let generation = 0;
+    const poll = async (cycle: number, remaining: number) => {
+      if (document.hidden) return;
+      const done = await check(order);
+      if (!stopped && cycle === generation && !done && remaining > 0) {
+        timer = setTimeout(() => void poll(cycle, remaining - 1), 3000);
+      }
     };
-    const onReturn = () => void refresh(5);
+    const onReturn = () => {
+      clearTimeout(timer);
+      void poll(++generation, 5);
+    };
+    onReturn();
     window.addEventListener('focus', onReturn);
     document.addEventListener('visibilitychange', onReturn);
-    retry = setTimeout(onReturn, 3000);
     return () => {
-      active = false;
-      clearTimeout(retry);
+      stopped = true;
+      clearTimeout(timer);
       window.removeEventListener('focus', onReturn);
       document.removeEventListener('visibilitychange', onReturn);
     };
-  }, [paymentBalance, setUser, smileCost, user.telegramId]);
+  }, [order, phase, check]);
+
+  async function openCheckout() {
+    if (!canBuy || phase !== 'waiting' || active.current) return;
+    // An explicit resume after returning from checkout must first check for
+    // a late provider notification. Never open a second payment as a fallback.
+    if (order?.orderId && (await check(order, true)) !== false) return;
+    const intent = order ?? { packageId: selected, gift, credits: sel.count, priceRub: sel.price, requestKey: newRequestKey() };
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy('open');
+    setError('');
+    rememberCheckout(owner, intent);
+    setOrder(intent);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    try {
+      const link = await createPaymentLink(intent.packageId, intent.gift, intent.requestKey, controller.signal);
+      if (controller.signal.aborted) return;
+      const settled = reconcile(intent, link);
+      const current = { ...intent, orderId: link.orderId };
+      if (!settled || link.review) rememberCheckout(owner, current);
+      setOrder(current);
+      if (!settled) {
+        const url = new URL(link.url);
+        if (url.protocol !== 'https:' || url.username || url.password) throw new Error('invalid_checkout');
+        WebApp.openLink(link.url);
+      }
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      const message = e instanceof Error ? e.message : '';
+      setError(/^40[13] /.test(message)
+        ? 'Оплата недоступна. Откройте приложение заново или напишите в поддержку.'
+        : 'Не удалось открыть оплату. Повторная попытка продолжит тот же заказ.');
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setBusy(null);
+      }
+    }
+  }
+
+  function choosePackage() {
+    active.current?.abort();
+    active.current = null;
+    rememberCheckout(owner, null);
+    setOrder(null);
+    setPhase('waiting');
+    setError('');
+    setBusy(null);
+    setBalance('checking');
+  }
 
   useBackButton(back);
   useMainButton({
-    text: busy
-      ? 'Готовим оплату…'
-      : !canBuy
-        ? 'Скоро'
-        : gift
-          ? `Подарить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`
-          : smileCost
-            ? `Купить ${sel.count} ${pluralGenerations(sel.count)} · ${sel.price.toLocaleString('ru-RU')} ₽`
-            : `Купить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`,
-    progress: busy,
+    text: busy === 'open' ? 'Готовим оплату…' : busy === 'check' ? 'Проверяем оплату…'
+      : phase === 'review' ? 'Написать в поддержку'
+      : paid ? gift ? 'Мои подарки' : 'Готово'
+      : order?.orderId ? 'Проверить оплату'
+      : order ? 'Продолжить заказ'
+      : !canBuy ? 'Оплата недоступна'
+      : gift ? `Подарить ${sel.count} за ${sel.price.toLocaleString('ru-RU')} ₽`
+      : `Купить ${sel.count} ${pluralGenerations(sel.count)} · ${sel.price.toLocaleString('ru-RU')} ₽`,
+    progress: Boolean(busy),
     enabled: canBuy && !busy,
     onClick: () => {
-      if (!canBuy || busy) return;
-      setBusy(true);
-      setFailed(false);
-      setPaymentBalance(gift ? null : user.credits);
-      createPaymentLink(sel.id, gift)
-        .then(({ url }) => WebApp?.openLink?.(url))
-        .catch(() => {
-          // Бэкенд не ответил — уводим в бота: там та же покупка живёт
-          // независимым путём, человек не остаётся ни с чем.
-          setFailed(true);
-          WebApp?.openTelegramLink?.(gift ? giftLink(sel) : buyLink(sel));
-        })
-        .finally(() => setBusy(false));
+      if (phase === 'review') WebApp.openTelegramLink(SUPPORT_URL);
+      else if (paid) gift ? openGifts() : back();
+      else if (order?.orderId) void check(order, true);
+      else void openCheckout();
     },
   });
+
+  if (order) {
+    const waiting = !paid && phase !== 'review';
+    return (
+      <Screen>
+        <ScreenIntro
+          title={phase === 'review' ? 'Платёж на проверке' : paid ? 'Оплата подтверждена'
+            : !order.orderId ? busy ? 'Готовим заказ' : 'Заказ не подтверждён' : 'Ожидаем подтверждения'}
+          sub={`${gift ? 'В подарок' : 'Себе'} · ${order.credits} ${pluralGenerations(order.credits)} · ${order.priceRub.toLocaleString('ru-RU')} ₽`}
+        />
+        <section className="smile-package-usage" aria-live="polite">
+          {phase === 'review' ? <p>Нужно сверить данные заказа. Не оплачивайте его повторно. Сообщите номер заказа поддержке.</p>
+            : paid ? gift ? <p>{phase === 'claimed' ? 'Подарок уже активирован.' : 'Ссылка и код доступны в личном чате с ботом в разделе «Мои подарки».'}</p>
+              : <p>Пакет зачислен на ваш баланс. Можно вернуться к работе.</p>
+            : order.orderId && <p>После оплаты подтверждение может прийти с задержкой. Если деньги списаны, не оплачивайте заказ повторно.</p>}
+          {paid && !gift && <p style={{ marginTop: 10 }}>
+            {balance === 'checking' ? 'Уточняем баланс…' : balance === 'stale' ? 'Пока не удалось обновить баланс.'
+              : `На балансе ${user.credits} ${pluralGenerations(user.credits)}.`}
+          </p>}
+          {error && <p role="alert" style={{ marginTop: 10, color: '#F4B19A' }}>{error}</p>}
+          {order.orderId && <p style={{ marginTop: 10, overflowWrap: 'anywhere' }}>Заказ {order.orderId}</p>}
+          {paid && !gift && balance === 'stale' && <button type="button" className="labframe-terms-link" onClick={reloadBalance}>Обновить баланс</button>}
+          {phase === 'review' && <button type="button" className="smile-release-dismiss" disabled={!!busy} onClick={() => void check(order, true)}>Проверить статус</button>}
+          {waiting && order.orderId && <button type="button" className="smile-release-dismiss" disabled={!!busy} onClick={() => void openCheckout()}>Открыть тот же заказ</button>}
+        </section>
+        {waiting && <button type="button" className="labframe-terms-link" onClick={() => WebApp.openTelegramLink(SUPPORT_URL)}>Помощь с оплатой</button>}
+        {phase !== 'review' && <button type="button" className="smile-release-dismiss" disabled={!!busy} onClick={choosePackage}>Вернуться к пакетам</button>}
+      </Screen>
+    );
+  }
 
   return (
     <Screen>
@@ -169,9 +281,10 @@ export function ScreenPricing() {
             color: 'var(--c-on-dark-2)',
           }}
         >
-          После оплаты бот пришлёт ссылку. Перешлите её тому, кому дарите — он откроет,
-          и генерации окажутся у него на балансе. Подарок бессрочный, а вам придёт
-          сообщение, когда его заберут.
+          После оплаты перешлите ссылку получателю. Он сможет забрать подарок в боте.
+          Срок действия подарка не ограничен.
+          <button type="button" className="labframe-terms-link" style={{ marginBottom: 0 }}
+            onClick={openGifts}>Мои подарки</button>
         </div>
       )}
 
@@ -237,7 +350,7 @@ export function ScreenPricing() {
                     <span style={{ marginTop: 2, opacity: 0.75 }}>
                       <IconCheck size={13} />
                     </span>
-                    <span style={{ opacity: 0.85 }}>{pt}</span>
+                    <span style={{ opacity: 0.85 }}>{gift && pt.endsWith('на баланс') ? `${p.count} генераций получателю` : pt}</span>
                   </div>
                 ))}
               </div>
@@ -251,9 +364,9 @@ export function ScreenPricing() {
 
       {/* Промокод здесь же: момент оплаты — когда бонус мотивирует сильнее всего,
           и при этом первой оплаты ещё не было, значит привязка ещё возможна. */}
-      <div style={{ padding: '0 16px 18px' }}>
+      {!gift && <div style={{ padding: '0 16px 18px' }}>
         <PromoCodeField hint="После оплаты вы и пригласивший получите бонусные генерации." />
-      </div>
+      </div>}
 
       <div
         style={{
@@ -265,9 +378,8 @@ export function ScreenPricing() {
       >
         {!canBuy
           ? 'Покупка временно недоступна. Напишите нам, если нужны генерации.'
-          : failed
-            ? 'Не получилось открыть оплату — открываем бота, купить можно там.'
-            : 'Нажмите кнопку внизу — откроется страница оплаты. После оплаты генерации появятся на балансе автоматически.'}
+          : gift ? 'После оплаты ссылка и код появятся в разделе «Мои подарки» в боте.'
+          : 'После подтверждения оплаты генерации появятся на вашем балансе.'}
       </div>
     </Screen>
   );

@@ -1,9 +1,4 @@
-// POST /bot-webhook — обработчик апдейтов Telegram. Нужен ровно для одного:
-// продать пакет генераций прямо в чате, не трогая мини-апп.
-//
-// Зачем в обход аппа: внутри мини-аппа кнопка покупки — заглушка «Скоро»,
-// а исходник фронта живёт отдельно от этого репозитория. Бот же целиком наш,
-// поэтому канал продаж поднимается здесь и работает независимо от фронта.
+// POST /bot-webhook — личный чат Telegram, пакеты, подарки и поддержка.
 //
 // Покупка идёт БЕЗ ввода команд. Пакеты живут в постоянной клавиатуре над полем
 // ввода: она не исчезает после нажатия, поэтому человек один раз её получает и
@@ -14,8 +9,10 @@
 // поэтому наружу почти всегда отдаём 200: повтор всё равно не починит ни
 // незаданный секрет, ни отвалившийся sendMessage, а очередь засорит.
 import { db } from '../_shared/db.ts';
-import { PACKAGES, normalizeGiftCode, type CreditPackage } from '../_shared/packages.ts';
-import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
+import { PACKAGES, type CreditPackage } from '../_shared/packages.ts';
+import { isGiftCode, sendGiftLinks } from '../_shared/gift-message.ts';
+import { PaymentLinkError } from '../_shared/payment-link.ts';
+import { issuePaymentLink } from '../_shared/payment-orders.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 import { smileAccess, smilePublicReleaseEnabled } from '../_shared/smile-release.ts';
 import { smileGiftState } from '../_shared/smile-gift.ts';
@@ -46,7 +43,7 @@ const CALLBACK_PREFIX = 'buy:';
 const MENU_COMMANDS = ['/start', '/kupit', '/купить', '/buy'];
 
 // Команды поддержки — на случай, если человек ищет её не кнопкой, а набором.
-const SUPPORT_COMMANDS = ['/support', '/помощь', '/help'];
+const SUPPORT_COMMANDS = ['/support', '/paysupport', '/помощь', '/help'];
 
 /**
  * Подпись кнопки пакета. Одна функция и для сборки клавиатуры, и для разбора
@@ -79,7 +76,7 @@ const PICK_TEXT =
 const GIFT_PICK_TEXT =
   'Какой пакет дарим? Кнопки ниже.\n\n' +
   'После оплаты пришлю ссылку — перешлите её тому, кому дарите. ' +
-  'Он откроет, и генерации окажутся у него на балансе. Подарок бессрочный.';
+  'Подарок бессрочный. Если потеряете ссылку, отправьте /gifts.';
 
 // Подпись кнопки подарочного пакета: та же цена, но с подарком впереди, чтобы
 // нажатие нельзя было спутать с обычной покупкой.
@@ -134,6 +131,7 @@ interface TgFrom {
 }
 
 interface Update {
+  update_id?: number;
   message?: {
     text?: string;
     chat?: { id: number; type?: string };
@@ -141,12 +139,20 @@ interface Update {
     photo?: unknown[];
     document?: unknown;
   };
-  callback_query?: { id: string; data?: string; from?: TgFrom; message?: { chat?: { id: number } } };
+  callback_query?: { id: string; data?: string; from?: TgFrom; message?: { chat?: { id: number; type?: string } } };
   /** Человек заблокировал бота (kicked) или разблокировал (member). */
   my_chat_member?: {
     chat?: { id: number; type?: string };
     new_chat_member?: { status?: string };
   };
+}
+
+// The buyer is part of the DB key. Preserve Telegram's update ID across
+// webhook redelivery, with a separate namespace from random WebApp keys.
+function paymentKey(updateId?: number): string | undefined {
+  if (updateId === undefined || !Number.isSafeInteger(updateId) || updateId < 0) return undefined;
+  const hex = updateId.toString(16).padStart(16, '0');
+  return `7467626f-${hex.slice(0, 4)}-4000-8000-${hex.slice(4)}`;
 }
 
 Deno.serve(async (req) => {
@@ -173,31 +179,28 @@ Deno.serve(async (req) => {
   }
 
   try {
-    if (update.callback_query) await onCallback(update.callback_query);
-    else if (update.message) await onMessage(update.message);
+    if (update.callback_query) await onCallback(update.callback_query, paymentKey(update.update_id));
+    else if (update.message) await onMessage(update.message, paymentKey(update.update_id));
     else if (update.my_chat_member) await onChatMember(update.my_chat_member);
-  } catch (e) {
-    // Логируем и всё равно подтверждаем: Telegram не должен долбить повторами.
-    console.error('bot-webhook упал:', e instanceof Error ? e.message : e);
+  } catch {
+    // Ошибка Telegram или PostgREST может содержать код подарка или токен.
+    console.error('bot_webhook_failed');
   }
 
   return new Response('ok');
 });
 
-async function onMessage(msg: NonNullable<Update['message']>) {
+async function onMessage(msg: NonNullable<Update['message']>, requestKey?: string) {
   const text = (msg.text ?? '').trim();
   const from = msg.from;
   const chatId = msg.chat?.id;
-  if (!from || !chatId) return;
-
-  // Отвечаем только в личке: если бота добавят в группу, он не должен
-  // откликаться на каждое сообщение участников.
-  const privateChat = !msg.chat?.type || msg.chat.type === 'private';
+  if (!from || !Number.isSafeInteger(from.id) || from.id <= 0 ||
+    msg.chat?.type !== 'private' || chatId !== from.id) return;
 
   // Прислали фото работы прямо в чат — частая ошибка новичка. Молчание здесь
   // выглядит как поломка, поэтому показываем, куда его загружать.
   if (!text) {
-    if (!privateChat || !(msg.photo || msg.document)) return;
+    if (!(msg.photo || msg.document)) return;
     if (await blocked(from, chatId)) return;
     await sendMessage(
       chatId,
@@ -208,7 +211,7 @@ async function onMessage(msg: NonNullable<Update['message']>) {
     return;
   }
 
-  if (smilePublicReleaseEnabled() && requestedSmileInfo(text, privateChat && chatId === from.id)) {
+  if (smilePublicReleaseEnabled() && requestedSmileInfo(text, true)) {
     if (await blocked(from, chatId)) return;
     await replyWithSmileInfo(chatId, await smileGiftState(from.id), Deno.env.get('BOT_TOKEN')?.trim() ?? '');
     return;
@@ -219,14 +222,14 @@ async function onMessage(msg: NonNullable<Update['message']>) {
   const giftPkg = giftPackageByLabel(text);
   if (giftPkg) {
     if (await blocked(from, chatId)) return;
-    await sendPaymentLink(from, chatId, giftPkg.id, true);
+    await sendPaymentLink(from, chatId, giftPkg.id, true, requestKey);
     return;
   }
 
   const pkg = packageByLabel(text);
   if (pkg) {
     if (await blocked(from, chatId)) return;
-    await sendPaymentLink(from, chatId, pkg.id);
+    await sendPaymentLink(from, chatId, pkg.id, false, requestKey);
     return;
   }
 
@@ -244,8 +247,22 @@ async function onMessage(msg: NonNullable<Update['message']>) {
     return;
   }
 
-  // /kupit@labframe_bot тоже считается: в группах Telegram дописывает имя бота.
+  // Поддерживаем также форму /команда@имя_бота.
   const cmd = normalize(text).split(/[\s@]/)[0];
+  const [, payload = '', ...extra] = text.split(/\s+/);
+
+  if (cmd === '/gifts' || (cmd === '/start' && payload === 'gifts')) {
+    if (await blocked(from, chatId)) return;
+    await listGifts(from.id);
+    return;
+  }
+
+  if (cmd === '/gift' || (cmd === '/start' && payload.startsWith('gift_'))) {
+    if (await blocked(from, chatId)) return;
+    const code = cmd === '/gift' ? payload : payload.slice('gift_'.length);
+    await claimGift(from, chatId, extra.length ? '' : code);
+    return;
+  }
 
   // Поддержка: кнопка клавиатуры или команда.
   if (normalize(text) === normalize(SUPPORT_BUTTON) || SUPPORT_COMMANDS.includes(cmd)) {
@@ -255,18 +272,14 @@ async function onMessage(msg: NonNullable<Update['message']>) {
   }
 
   if (!MENU_COMMANDS.includes(cmd)) {
-    if (privateChat) await replyToFreeText(from, chatId);
+    await replyToFreeText(from, chatId);
     return;
   }
 
   // Переход из мини-аппа с уже выбранным пакетом: t.me/<bot>?start=buy_p50.
-  // Там кнопка покупки не открывает платёжную страницу сама — Telegram разрешает
-  // продавать цифровые товары внутри мини-аппов только за Stars, — поэтому апп
-  // передаёт выбор боту, а ссылку на оплату выдаём уже здесь.
-  const payload = text.trim().split(/\s+/)[1] ?? '';
   if (cmd === '/start' && payload.startsWith('buy_')) {
     if (await blocked(from, chatId)) return;
-    await sendPaymentLink(from, chatId, payload.slice('buy_'.length).toLowerCase());
+    await sendPaymentLink(from, chatId, payload.slice('buy_'.length).toLowerCase(), false, requestKey);
     return;
   }
 
@@ -274,7 +287,7 @@ async function onMessage(msg: NonNullable<Update['message']>) {
   // ссылка на активацию, и путать оплату с выдачей генераций нельзя.
   if (cmd === '/start' && payload.startsWith('giftbuy_')) {
     if (await blocked(from, chatId)) return;
-    await sendPaymentLink(from, chatId, payload.slice('giftbuy_'.length).toLowerCase(), true);
+    await sendPaymentLink(from, chatId, payload.slice('giftbuy_'.length).toLowerCase(), true, requestKey);
     return;
   }
 
@@ -283,15 +296,6 @@ async function onMessage(msg: NonNullable<Update['message']>) {
   // Мини-апп свои ссылки шлёт через startapp и разбирает сам, но код гуляет и
   // по чатам обычной ссылкой на бота — раньше её было некому прочитать, и
   // приглашение просто терялось. Теперь /start наш, и терять больше нечего.
-  // Активация подарка: t.me/<bot>?start=gift_DAR-XXXXXX.
-  // Ссылку пересылают в любой чат, поэтому открыть её может кто угодно —
-  // и это задумано: кто открыл, тот и получил генерации.
-  if (cmd === '/start' && payload.startsWith('gift_')) {
-    if (await blocked(from, chatId)) return;
-    await claimGift(from, chatId, payload.slice('gift_'.length));
-    return;
-  }
-
   if (cmd === '/start' && payload.startsWith('ref_')) {
     if (await blocked(from, chatId)) return;
     const res = await applyReferral(from.id, parseStartParam(payload));
@@ -398,10 +402,12 @@ async function onChatMember(m: NonNullable<Update['my_chat_member']>) {
   }
 }
 
-async function onCallback(cq: NonNullable<Update['callback_query']>) {
+async function onCallback(cq: NonNullable<Update['callback_query']>, requestKey?: string) {
   const from = cq.from;
   const chatId = cq.message?.chat?.id;
   const data = cq.data ?? '';
+  if (!from || !Number.isSafeInteger(from.id) || from.id <= 0 ||
+    cq.message?.chat?.type !== 'private' || chatId !== from.id) return;
 
   // «Не присылать советы» под сообщением воронки. Отвечаем всплывашкой,
   // а не новым сообщением: человек как раз просил писать ему поменьше.
@@ -413,8 +419,13 @@ async function onCallback(cq: NonNullable<Update['callback_query']>) {
     return;
   }
 
-  await answerCallbackQuery(cq.id);
-  if (!from || !chatId) return;
+  await answerCallbackQuery(cq.id).catch(() => {});
+  const next = /^gifts:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/i.exec(data);
+  if (next) {
+    if (await blocked(from, chatId)) return;
+    await listGifts(from.id, next[1]);
+    return;
+  }
 
   // «Выбрать пакет» под сообщением воронки — показываем пакеты и заодно
   // ставим клавиатуру оплаты, чтобы в следующий раз она была под рукой.
@@ -427,7 +438,7 @@ async function onCallback(cq: NonNullable<Update['callback_query']>) {
   if (!data.startsWith(CALLBACK_PREFIX)) return;
   if (await blocked(from, chatId)) return;
 
-  await sendPaymentLink(from, chatId, data.slice(CALLBACK_PREFIX.length));
+  await sendPaymentLink(from, chatId, data.slice(CALLBACK_PREFIX.length), false, requestKey);
 }
 
 /** Человеческий ответ на попытку применить приглашение. */
@@ -445,19 +456,29 @@ function referralReply(res: { ok: boolean; already?: boolean; reason?: string })
 }
 
 /** Собирает ссылку и отправляет её кнопкой «Оплатить». */
-async function sendPaymentLink(from: TgFrom, chatId: number, packageId: string, gift = false) {
+async function sendPaymentLink(from: TgFrom, chatId: number, packageId: string, gift: boolean, requestKey?: string) {
   try {
-    const { data: buyer } = await db.from('users').select('banned,is_admin,smile_tester').eq('id', from.id).maybeSingle();
-    const link = buildPaymentLink(from.id, packageId, `@${from.username ?? from.id}`, gift,
-      smileAccess(from.id, envAdminIds(), buyer).paid);
-    console.log(`ссылка через бота: юзер ${from.id}, ${link.orderId}, ${link.priceRub}₽${gift ? ', подарок' : ''}`);
+    const { data: buyer, error } = await db.from('users').select('banned,is_admin,smile_tester').eq('id', from.id).maybeSingle();
+    if (error || buyer?.banned !== false) {
+      await sendMessage(chatId, 'Сейчас не удалось подтвердить доступ к оплате. Попробуйте позже или напишите /support.');
+      return;
+    }
+    const link = await issuePaymentLink(from.id, packageId, `@${from.username ?? from.id}`, gift,
+      smileAccess(from.id, envAdminIds(), buyer).paid, requestKey);
+    if (!link.url) {
+      await sendMessage(chatId, link.review
+        ? 'Платёж проверяется. Не оплачивайте заказ повторно. Если нужна помощь, напишите /support.'
+        : gift ? 'Подарок уже оплачен. Получить неактивированные ссылки можно командой /gifts.'
+        : 'Этот заказ уже оплачен. Проверьте баланс в приложении.');
+      return;
+    }
 
     await sendMessage(
       chatId,
       gift
         ? `Подарок: ${link.credits} генераций за ${link.priceRub} ₽.\n\n` +
           'Нажмите кнопку ниже — откроется страница оплаты. Сразу после оплаты ' +
-          'пришлю ссылку, которую останется переслать тому, кому дарите.'
+          'пришлю ссылку для получателя. Восстановить её можно командой /gifts.'
         : `Пакет: ${link.credits} генераций за ${link.priceRub} ₽.\n\n` +
           'Нажмите кнопку ниже — откроется страница оплаты. ' +
           'Генерации зачислятся автоматически сразу после оплаты.',
@@ -472,12 +493,13 @@ async function sendPaymentLink(from: TgFrom, chatId: number, packageId: string, 
         chatId,
         e.code === 'unknown_package'
           ? 'Такого пакета нет — выберите кнопкой ниже.'
-          : 'Оплата временно недоступна. Напишите нам, мы начислим генерации вручную.',
-        buyKeyboard(),
+          : 'Оплата временно недоступна. Попробуйте позже или напишите /support.',
+        gift ? giftKeyboard() : buyKeyboard(),
       );
       return;
     }
-    throw e;
+    console.error('payment_link_unavailable');
+    await sendMessage(chatId, 'Не удалось открыть оплату. Если вы уже заплатили, не платите ещё раз. Напишите /support.');
   }
 }
 
@@ -487,7 +509,7 @@ async function sendPaymentLink(from: TgFrom, chatId: number, packageId: string, 
  * их он не сможет — и деньги придётся возвращать.
  */
 async function blocked(from: TgFrom, chatId: number): Promise<boolean> {
-  await db.from('users').upsert(
+  const { data, error } = await db.from('users').upsert(
     {
       id: from.id,
       username:      from.username      ?? null,
@@ -499,14 +521,47 @@ async function blocked(from: TgFrom, chatId: number): Promise<boolean> {
       bot_blocked_at: null,
     },
     { onConflict: 'id', ignoreDuplicates: false },
-  );
-
-  const { data } = await db.from('users').select('banned').eq('id', from.id).maybeSingle();
-  if (data?.banned) {
-    await sendMessage(chatId, 'Покупка недоступна для этого аккаунта.');
+  ).select('banned').single();
+  if (error || typeof data?.banned !== 'boolean') {
+    console.error('bot_profile_unavailable');
+    await sendMessage(chatId, 'Не удалось проверить аккаунт. Повторите запрос через минуту.');
+    return true;
+  }
+  if (data.banned) {
+    const support = supportButton();
+    await sendMessage(chatId, 'Доступ к этому аккаунту ограничен.', support.length ? { inline: [support] } : undefined);
     return true;
   }
   return false;
+}
+
+// UUID pagination keeps later pages reachable even if an earlier gift is
+// claimed. The cursor is only a position, never proof of purchase.
+async function listGifts(buyerId: number, after?: string) {
+  const limit = 5;
+  let query = db.from('gifts').select('id,buyer_id,claimed_at,claimed_by,code,credits')
+    .eq('buyer_id', buyerId).is('claimed_at', null).is('claimed_by', null)
+    .order('id').limit(limit + 1);
+  if (after) query = query.gt('id', after);
+  const { data, error } = await query;
+  if (error || !Array.isArray(data) ||
+    data.some(g => g.buyer_id !== buyerId || g.claimed_at !== null || g.claimed_by !== null)) {
+    console.error('gift_list_unavailable');
+    await sendMessage(buyerId, 'Не удалось проверить подарки. Повторите /gifts через минуту.');
+    return;
+  }
+  if (!data.length) {
+    await sendMessage(buyerId, after
+      ? 'Больше подарков нет. Обновить список можно командой /gifts.'
+      : 'Пока нет неактивированных подарков. Если вы только что оплатили подарок, повторите /gifts через минуту. Если он не появится, напишите /support.');
+    return;
+  }
+  try {
+    await sendGiftLinks(buyerId, data.slice(0, limit), data.length > limit ? data[limit - 1].id : undefined);
+  } catch {
+    console.error('gift_redelivery_unconfirmed');
+    await sendMessage(buyerId, 'Подарки сохранены. Если ссылки не пришли, повторите /gifts через минуту.');
+  }
 }
 
 /**
@@ -517,32 +572,46 @@ async function blocked(from: TgFrom, chatId: number): Promise<boolean> {
  * дважды, а второму честно скажем, что подарок уже забрали.
  */
 async function claimGift(from: TgFrom, chatId: number, rawCode: string) {
-  const code = normalizeGiftCode(rawCode);
-  if (!code) {
-    await sendMessage(chatId, 'Код подарка не разобрал. Откройте ссылку целиком.', {
+  const code = rawCode.trim().toUpperCase();
+  if (!isGiftCode(code)) {
+    await sendMessage(chatId, 'Проверьте код подарка. Откройте ссылку целиком или отправьте /gift и код через пробел.', {
       inline: [[openAppButton()]],
     });
     return;
   }
 
-  const { data, error } = await db.rpc('claim_gift', { p_code: code, p_user_id: from.id });
+  const params = { p_code: code, p_user_id: from.id };
+  const { data, error } = await db.rpc('claim_gift', params);
   if (error) {
-    console.error('claim_gift упал:', error.message);
-    await sendMessage(chatId, 'Не получилось забрать подарок, попробуйте через минуту.');
+    console.error('gift_claim_unconfirmed');
+    await sendMessage(chatId, 'Не удалось подтвердить активацию. Откройте ту же ссылку через минуту. Повторного начисления не будет.');
     return;
   }
 
   const gift = Array.isArray(data) ? data[0] : data;
   if (!gift) {
-    // Либо кода нет вовсе, либо подарок уже забрали — для человека это одно и
-    // то же: генераций он не получит. Разницу пишем только в лог.
-    console.log(`подарок ${code} не выдан юзеру ${from.id}: нет кода или уже активирован`);
+    // This also recovers an ambiguous response if the first claim committed
+    // but the network failed before the recipient saw the confirmation.
+    const result = await db.rpc('gift_claimed_by_me', params);
+    if (result.error || typeof result.data !== 'boolean') {
+      console.error('gift_status_unavailable');
+      await sendMessage(chatId, 'Не удалось проверить активацию. Откройте ту же ссылку через минуту.');
+      return;
+    }
     await sendMessage(
       chatId,
-      'Этот подарок уже активирован — генерации забрал тот, кто открыл ссылку раньше.\n\n' +
-      'Если это ошибка, напишите в поддержку.',
+      result.data
+        ? 'Вы уже активировали этот подарок. Генерации были зачислены на ваш баланс.'
+        : 'Код не найден или подарок уже активирован. Если это ошибка, напишите в поддержку.',
       { inline: [[openAppButton()], ...(supportButton().length ? [supportButton()] : [])] },
     );
+    return;
+  }
+
+  if (!Number.isSafeInteger(gift.buyer_id) || gift.buyer_id <= 0 ||
+    !Number.isSafeInteger(gift.credits) || gift.credits <= 0) {
+    console.error('gift_claim_invalid_response');
+    await sendMessage(chatId, 'Проверьте баланс в приложении или откройте ссылку ещё раз.');
     return;
   }
 
@@ -554,7 +623,7 @@ async function claimGift(from: TgFrom, chatId: number, rawCode: string) {
     (typeof me?.credits === 'number' ? ` Всего теперь ${me.credits}.` : '') +
     `\n\n${WELCOME_BODY}`,
     { inline: [[openAppButton('Открыть и попробовать')]] },
-  );
+  ).catch(() => console.error('gift_confirmation_unconfirmed'));
 
   // Дарителю — что подарок дошёл. Без имени получателя: человек мог переслать
   // ссылку кому угодно, и раскрывать, кто именно её открыл, мы не вправе.
@@ -563,7 +632,7 @@ async function claimGift(from: TgFrom, chatId: number, rawCode: string) {
       Number(gift.buyer_id),
       `Ваш подарок забрали 🎁\n\n${gift.credits} генераций ушли адресату. Спасибо, что делитесь LabFrame.`,
     );
-  } catch (e) {
-    console.error('не смогли сообщить дарителю:', e instanceof Error ? e.message : e);
+  } catch {
+    console.error('gift_buyer_notice_unconfirmed');
   }
 }

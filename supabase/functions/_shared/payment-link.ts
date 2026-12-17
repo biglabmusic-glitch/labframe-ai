@@ -1,13 +1,10 @@
 // Сборка ссылки на оплату Продамуса — общая для админского и пользовательского входа.
 //
 // У Продамуса ссылка — это просто URL с параметрами, никакого вызова API и
-// токена не нужно. Всё, что вебхуку понадобится знать о покупке, зашито в
-// order_id, а order_id входит в подписанные данные уведомления — значит
-// подменить адресата начисления нельзя.
+// токена не нужно. Новые ссылки собирает issuePaymentLink после записи заказа.
 //
 // Цена уходит в ссылке параметром, и покупатель может подправить её в адресной
-// строке до оплаты. Это НЕ дыра: payment-webhook сверяет пришедшую сумму с
-// PACKAGES и при расхождении не начисляет. Здесь просто подставляем прайс.
+// строке до оплаты. Сумму сверяем с ценой на момент выдачи ссылки.
 import { PACKAGES, buildOrderId, packageById } from './packages.ts';
 import { smilePublicReleaseEnabled } from './smile-release.ts';
 
@@ -42,8 +39,9 @@ export function buildPaymentLink(
   customerLabel: string,
   gift = false,
   paidSmile = false,
+  saved?: { orderId: string; credits: number; priceRub: number },
 ): PaymentLink {
-  const pkg = packageById(packageId);
+  const pkg = saved ?? packageById(packageId);
   if (!pkg) {
     throw new PaymentLinkError('unknown_package', 400, { known: PACKAGES.map((p) => p.id) });
   }
@@ -51,9 +49,9 @@ export function buildPaymentLink(
   // Базовый адрес формы вида https://<магазин>.payform.ru — из env, потому что
   // он появится только после регистрации в Продамусе и может смениться.
   const formUrl = (Deno.env.get('PRODAMUS_FORM_URL') ?? '').replace(/\/+$/, '');
-  if (!formUrl) throw new PaymentLinkError('not_configured', 500);
+  if (!/^https:\/\/[^\s?#@]+$/i.test(formUrl)) throw new PaymentLinkError('not_configured', 500);
 
-  const orderId = buildOrderId(tgId, pkg.id, gift);
+  const orderId = saved?.orderId ?? buildOrderId(tgId, packageId, gift);
 
   const q = new URLSearchParams({
     order_id: orderId,

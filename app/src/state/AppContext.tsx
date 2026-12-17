@@ -45,6 +45,7 @@ interface AppContextValue extends AppState {
    * с полным счётом увидит «генерации закончились».
    */
   balanceKnown: boolean;
+  refreshBalance: () => Promise<boolean>;
   startupError: 'session' | 'connection' | null;
   retryStartup: () => void;
   /** Когда принята политика обработки данных. null — не принимал, пускать нельзя. */
@@ -174,6 +175,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [startupError, setStartupError] = useState<'session' | 'connection' | null>(null);
   const [startupAttempt, setStartupAttempt] = useState(0);
   const retryStartup = useCallback(() => setStartupAttempt((attempt) => attempt + 1), []);
+  const balanceRead = useRef(0);
+  const refreshBalance = useCallback(async () => {
+    if (!isBackendReady() || !user.telegramId || !balanceKnown) return false;
+    const request = ++balanceRead.current;
+    const profile = await api.me().catch(() => null);
+    if (request !== balanceRead.current || !profile?.user || profile.user.telegramId !== user.telegramId ||
+        !Number.isSafeInteger(profile.user.credits)) return false;
+    const { credits, smileGiftAvailable } = profile.user;
+    setUserState(prev => prev.telegramId === user.telegramId
+      ? { ...prev, credits, ...(smileGiftAvailable !== undefined ? { smileGiftAvailable } : {}) } : prev);
+    return true;
+  }, [user.telegramId, balanceKnown]);
+
+  // Purchases and gift claims may finish in another Telegram window while
+  // this WebView stays alive, including when the pricing screen was closed.
+  useEffect(() => {
+    const onVisible = () => { if (!document.hidden) void refreshBalance(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { document.removeEventListener('visibilitychange', onVisible); };
+  }, [refreshBalance]);
   const lastHistoryRefresh=useRef(0);
   useEffect(()=>{
     if(!isBackendReady())return;
@@ -319,7 +340,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
   }, [brand, onboarded, history, draft]);
 
-  const setUser  = useCallback((u: Partial<User>)      => setUserState((p) => ({ ...p, ...u })), []);
+  const setUser  = useCallback((u: Partial<User>) => {
+    if (u.credits !== undefined) balanceRead.current++;
+    setUserState((p) => ({ ...p, ...u }));
+  }, []);
   const setBrand = useCallback((b: Partial<BrandData>) => setBrandState((p) => ({ ...p, ...b })), []);
   const setDraft = useCallback((d: Partial<Draft>)     => setDraftState((p) => ({ ...p, ...d })), []);
   const resetDraft = useCallback(() => setDraftState(initialDraft), []);
@@ -355,8 +379,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<AppContextValue>(
-    () => ({ user, brand, draft, history, onboarded, setUser, setBrand, setDraft, resetDraft, completeOnboarding, addToHistory, syncBrandToServer, syncing, balanceLoaded, balanceKnown, startupError, retryStartup, consentAt, consentKnown, giveConsent }),
-    [user, brand, draft, history, onboarded, setUser, setBrand, setDraft, resetDraft, completeOnboarding, addToHistory, syncBrandToServer, syncing, balanceLoaded, balanceKnown, startupError, retryStartup, consentAt, consentKnown, giveConsent],
+    () => ({ user, brand, draft, history, onboarded, setUser, setBrand, setDraft, resetDraft, completeOnboarding, addToHistory, syncBrandToServer, syncing, balanceLoaded, balanceKnown, refreshBalance, startupError, retryStartup, consentAt, consentKnown, giveConsent }),
+    [user, brand, draft, history, onboarded, setUser, setBrand, setDraft, resetDraft, completeOnboarding, addToHistory, syncBrandToServer, syncing, balanceLoaded, balanceKnown, refreshBalance, startupError, retryStartup, consentAt, consentKnown, giveConsent],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

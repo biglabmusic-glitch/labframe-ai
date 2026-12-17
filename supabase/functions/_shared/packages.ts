@@ -29,8 +29,7 @@ export function packageById(id: string): CreditPackage | undefined {
  * Сравниваем в копейках, чтобы не ловить погрешность плавающей точки.
  */
 export function amountMatches(pkg: CreditPackage, sum: string): boolean {
-  const kopecks = Math.round(Number(sum) * 100);
-  return Number.isFinite(kopecks) && kopecks === pkg.priceRub * 100;
+  return /^\d{1,8}(?:\.\d{1,2})?$/.test(sum) && Number(sum) === pkg.priceRub;
 }
 
 /**
@@ -73,7 +72,7 @@ export function buildOrderId(tgId: number, packageId: string, gift = false): str
 const GIFT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function generateGiftCode(): string {
-  const bytes = new Uint8Array(6);
+  const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   let s = '';
   for (const b of bytes) s += GIFT_ALPHABET[b % GIFT_ALPHABET.length];

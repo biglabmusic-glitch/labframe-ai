@@ -1,23 +1,16 @@
-// POST /payment-link — ссылка на оплату пакета для ТЕКУЩЕГО юзера.
-// GET  /payment-link — серверный прайс: [{ id, credits, priceRub }].
-//
-// Раньше ссылку умел выдавать только админ (action payment-link в /admin) и слал
-// её покупателю руками. Здесь тот же сборщик, но вход по Telegram initData —
-// покупка проходит без участия владельца.
-//
-// Денег функция не трогает: она собирает URL и всё. Начисление делает
-// payment-webhook после уведомления Продамуса, сверяя сумму с серверным
-// прайсом. Поэтому выпросить лишние кредиты, дёргая этот эндпоинт, нельзя:
-// максимум получишь ссылку на честную оплату.
+// Public GET returns prices. Order detail and creation both require the buyer's Telegram identity.
 import { authorize, corsPreflight, jsonResponse } from '../_shared/auth.ts';
 import { db } from '../_shared/db.ts';
 import { PACKAGES } from '../_shared/packages.ts';
 import { envAdminIds } from '../_shared/admins.ts';
 import { smileAccess } from '../_shared/smile-release.ts';
-import { PaymentLinkError, buildPaymentLink } from '../_shared/payment-link.ts';
+import { PaymentLinkError } from '../_shared/payment-link.ts';
+import { issuePaymentLink, paymentStatus } from '../_shared/payment-orders.ts';
+import { readJsonBody } from '../_shared/http-body.ts';
 
 interface Body {
   packageId?: string;
+  requestKey?: string;
   /** true — пакет покупается в подарок: после оплаты придёт код, а не генерации. */
   gift?: boolean;
 }
@@ -25,18 +18,32 @@ interface Body {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return corsPreflight();
 
-  // Прайс отдаём с сервера, чтобы у фронта не было своей копии цен.
-  if (req.method === 'GET') return jsonResponse({ packages: PACKAGES });
-
-  if (req.method !== 'POST') return jsonResponse({ error: 'method' }, { status: 405 });
+  const query = new URL(req.url).searchParams;
+  if (req.method === 'GET' && !query.has('orderId')) return jsonResponse({ packages: PACKAGES });
+  if (!['GET', 'POST'].includes(req.method)) return jsonResponse({ error: 'method' }, { status: 405 });
 
   const auth = await authorize(req);
   if ('response' in auth) return auth.response;
   const tg = auth.user;
 
-  // Как в create-job: гарантируем строку в users. Когда придёт уведомление об
-  // оплате, начислять уже точно будет кому — даже если юзер не заходил в /me.
-  await db.from('users').upsert(
+  if (req.method === 'GET') {
+    try {
+      return jsonResponse(await paymentStatus(tg.id, query.get('orderId') ?? ''));
+    } catch (e) {
+      if (e instanceof PaymentLinkError) return jsonResponse({ error: e.code }, { status: e.status });
+      return jsonResponse({ error: 'payment_unavailable' }, { status: 503 });
+    }
+  }
+  let body: Body;
+  try {
+    body = await readJsonBody<Body>(req, 2048);
+    if (typeof body.packageId !== 'string' || (body.gift !== undefined && typeof body.gift !== 'boolean')) {
+      throw new Error('invalid_input');
+    }
+  } catch {
+    return jsonResponse({ error: 'bad_body' }, { status: 400 });
+  }
+  const { error: profileError } = await db.from('users').upsert(
     {
       id: tg.id,
       username:      tg.username      ?? null,
@@ -51,21 +58,15 @@ Deno.serve(async (req) => {
 
   // Забаненному ссылку не выдаём: иначе он оплатит, вебхук честно начислит
   // кредиты, а тратить их он не сможет — и придётся возвращать деньги.
-  const { data: userRow } = await db
+  if (profileError) return jsonResponse({ error: 'profile_unavailable' }, { status: 503 });
+  const { data: userRow, error: readError } = await db
     .from('users').select('banned,is_admin,smile_tester').eq('id', tg.id).maybeSingle();
-  if (userRow?.banned) return jsonResponse({ error: 'banned' }, { status: 403 });
-
-  let body: Body;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse({ error: 'bad_body' }, { status: 400 });
-  }
+  if (readError || !userRow) return jsonResponse({ error: 'profile_unavailable' }, { status: 503 });
+  if (userRow.banned) return jsonResponse({ error: 'banned' }, { status: 403 });
 
   try {
-    const link = buildPaymentLink(tg.id, body.packageId ?? '', `@${tg.username ?? tg.id}`, body.gift === true,
-      smileAccess(tg.id, envAdminIds(), userRow).paid);
-    console.log(`ссылка на оплату: юзер ${tg.id}, ${link.orderId}, ${link.priceRub}₽${body.gift ? ', подарок' : ''}`);
+    const link = await issuePaymentLink(tg.id, body.packageId, `@${tg.username ?? tg.id}`, body.gift === true,
+      smileAccess(tg.id, envAdminIds(), userRow).paid, body.requestKey);
     return jsonResponse({ ok: true, ...link });
   } catch (e) {
     if (e instanceof PaymentLinkError) {
