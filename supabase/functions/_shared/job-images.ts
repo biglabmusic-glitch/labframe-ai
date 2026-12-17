@@ -12,6 +12,7 @@ import {
   submitImageTask,
 } from './image-tasks.ts';
 import { boundedInt } from './job-input.ts';
+import { chooseImageRoute } from './image-routing.ts';
 
 interface Attempt {
   id: string;
@@ -21,6 +22,7 @@ interface Attempt {
   status: 'starting' | 'pending' | 'succeeded' | 'failed' | 'unknown';
   provider_task_id: string | null;
   result_url: string | null;
+  error_code: string | null;
 }
 export type JobImage = { status: 'pending' } | {
   status: 'done';
@@ -28,6 +30,30 @@ export type JobImage = { status: 'pending' } | {
   provider: string;
   durationMs: number;
 };
+
+// A worker may restart between persisting a rejection and closing the job.
+// Only the same explicit rejection that permitted failover may do so on resume.
+function allowsBackup(attempt: Attempt): boolean {
+  if (attempt.error_code === 'provider_failed') return true;
+  return !attempt.provider_task_id &&
+    /^(account_(401|402|403)|provider_rate_limit|provider_not_configured)$/.test(attempt.error_code ?? '');
+}
+
+// Keep the only copy of an acknowledged task in memory across a short DB outage.
+// Retry the same fenced PATCH, never the corresponding paid provider request.
+async function persistProgress(attempt: Attempt, values: Partial<Attempt>) {
+  const patch = { ...values, updated_at: new Date().toISOString() };
+  for (let write = 0; write < 3; write++) {
+    const { data, error, status } = await db.from('ai_image_attempts').update(patch)
+      .eq('id', attempt.id).eq('status', attempt.status).select('id');
+    // A stale worker or a lost PATCH reply can leave zero matching rows.
+    // Defer for a fresh read instead of using an unconfirmed result.
+    if (!error && data?.[0]?.id === attempt.id) return;
+    if (status && status < 500 && status !== 408 && status !== 429) break;
+    if (write < 2) await new Promise((resolve) => setTimeout(resolve, 200 * (write + 1)));
+  }
+  throw new Error('attempt_save_unavailable');
+}
 
 async function health(route: ImageRoute, success: boolean, code?: string) {
   const { error } = await db.rpc('record_ai_provider_result', {
@@ -43,6 +69,7 @@ export async function advanceJobImage(
   workerToken: string,
   input: ImageInput,
   testProvider?: string,
+  pollUntil = 0,
 ): Promise<JobImage> {
   const { data, error } = await db.from('ai_image_attempts').select('*').eq('job_id', jobId).order(
     'attempt_no',
@@ -58,6 +85,9 @@ export async function advanceJobImage(
       durationMs: 0,
     };
   }
+  if (previous?.status === 'failed' && !allowsBackup(previous)) {
+    throw new Error(previous.error_code ?? 'image_providers_unavailable');
+  }
   // Starting without an id means an earlier process died around POST. Never POST it again.
   if (previous && ['starting', 'unknown'].includes(previous.status)) {
     if (previous.status === 'starting') {
@@ -69,7 +99,9 @@ export async function advanceJobImage(
       if (unknownError) throw new Error('storage_unavailable');
       await health(previous, false, 'submission_unknown');
     }
-    return { status: 'pending' };
+    // There is no task id to poll. Waiting until the watchdog cannot recover it.
+    // Preserve the ambiguous attempt for reconciliation and refund the job now.
+    throw new Error('provider_submission_unknown');
   }
 
   let attempt = previous;
@@ -81,15 +113,10 @@ export async function advanceJobImage(
       !attempt || route.provider !== attempt.provider
     );
     const { data: providers, error: healthError } = await db.from('ai_provider_health').select(
-      'provider,open_until',
+      'provider,open_until,last_error_code,last_failure_at',
     );
     if (healthError) throw new Error('provider_health_unavailable');
-    const blocked = new Set(
-      (testProvider ? [] : providers ?? []).filter((row) =>
-        row.open_until && new Date(row.open_until).getTime() > Date.now()
-      ).map((row) => row.provider),
-    );
-    const route = routes.find((candidate) => !blocked.has(providerFamily(candidate.provider)));
+    const route = chooseImageRoute(routes, testProvider ? [] : providers ?? []);
     if (!route) throw new Error('image_providers_unavailable');
     const { data: created, error: createError } = await db.rpc('begin_image_attempt', {
       p_job_id: jobId,
@@ -109,22 +136,40 @@ export async function advanceJobImage(
     submitting = true;
   }
   if (!attempt) throw new Error('attempt_unavailable');
+  if (!submitting && !attempt.provider_task_id) throw new Error('provider_submission_unknown');
   const route: ImageRoute = { provider: attempt.provider, model: attempt.model };
   const t0 = Date.now();
   try {
-    const result = submitting
-      ? await submitImageTask(route, input)
+    let result = submitting
+      ? await submitImageTask(route, input, undefined, route.provider === 'polza' ? attempt.id : undefined)
       : await pollImageTask(route, attempt.provider_task_id!);
-    const { error: saveError } = await db.from('ai_image_attempts').update({
-      status: result.status === 'done' ? 'succeeded' : 'pending',
+    if (result.status === 'pending') {
+      if (submitting) {
+        // A closed WebView leaves only the minute-based queue sweep. Save the
+        // ID before waiting, then do a few GETs inside the existing lease.
+        await persistProgress(attempt, {
+          status: 'pending', provider_task_id: result.id, result_url: null, error_code: null,
+        });
+        attempt = { ...attempt, status: 'pending', provider_task_id: result.id };
+        submitting = false;
+      }
+      await health(route, true);
+      for (let poll = 0; poll < 4 && Date.now() + 4000 <= pollUntil; poll++) {
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        if (Date.now() > pollUntil) break;
+        result = await pollImageTask(route, attempt.provider_task_id!);
+        if (result.status === 'done') break;
+      }
+      if (result.status === 'pending') return { status: 'pending' };
+    }
+    await persistProgress(attempt, {
+      status: 'succeeded',
       provider_task_id: result.id ?? attempt.provider_task_id,
-      result_url: result.status === 'done' ? result.url : null,
+      result_url: result.url,
       error_code: null,
-      updated_at: new Date().toISOString(),
-    }).eq('id', attempt.id);
-    if (saveError) throw new Error('attempt_save_unavailable');
+    });
     await health(route, true);
-    return result.status === 'pending' ? { status: 'pending' } : {
+    return {
       status: 'done',
       imageUrl: result.url,
       provider: `${route.provider}:${route.model}`,
@@ -133,16 +178,15 @@ export async function advanceJobImage(
   } catch (error) {
     if (!(error instanceof ImageTaskError)) throw error;
     await health(route, false, error.code);
-    // Once an id exists, transient failures only defer polling that very task.
-    if (!submitting && !error.definitive) return { status: 'pending' };
+    // A GET error, even HTTP 401/402/403/404, cannot prove the paid task failed.
+    // Only a terminal failure reported by the task permits a new submission.
+    if (!submitting && error.code !== 'provider_failed') return { status: 'pending' };
     const unknown = submitting && !error.definitive;
-    const { error: updateError } = await db.from('ai_image_attempts').update({
+    await persistProgress(attempt, {
       status: unknown ? 'unknown' : 'failed',
       error_code: error.code,
-      updated_at: new Date().toISOString(),
-    }).eq('id', attempt.id);
-    if (updateError) throw new Error('attempt_save_unavailable');
-    if (unknown) return { status: 'pending' };
+    });
+    if (unknown) throw new Error('provider_submission_unknown');
     if (error.canFallback && attempt.attempt_no < 2) return { status: 'pending' };
     throw new Error(error.code);
   }

@@ -1,4 +1,4 @@
-import { readBodyBytes, readTextBody } from "./http-body.ts";
+import { BodyError, readBodyBytes, readTextBody } from "./http-body.ts";
 import { Buffer } from "node:buffer";
 import type { ImageInput } from "./image-contracts.ts";
 
@@ -29,6 +29,7 @@ export const providerFamily = (
   provider: ImageProvider,
 ): "polza" | "replicate" | "fal" =>
   provider.startsWith("replicate") ? "replicate" : provider as "polza" | "fal";
+const REPLICATE_NANO_2 = "google/nano-banana-2";
 const TASK_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 export const FAL_FILL_MODEL = "fal-ai/flux-pro/v1/fill";
 const FAL_MODELS = [
@@ -44,6 +45,10 @@ export function imageRoute(name: string): ImageRoute | null {
       model: Deno.env.get("POLZA_IMAGE_MODEL") ??
         "google/gemini-3.1-flash-image-preview",
     };
+  }
+  if (name === "replicate-nano-2" && Deno.env.get("REPLICATE_API_TOKEN")) {
+    // Reuse the existing DB provider and Replicate health bucket; keep the exact model.
+    return { provider: "replicate-nano", model: REPLICATE_NANO_2 };
   }
   if (
     ["flux-kontext", "replicate-flux", "nano-banana", "replicate-nano"]
@@ -73,8 +78,11 @@ export function imageRoutes(): ImageRoute[] {
   const primaryName = selected === "auto"
     ? Deno.env.get("REPLICATE_API_TOKEN") ? "flux-kontext" : "polza"
     : selected;
-  const backupName = Deno.env.get("IMAGE_BACKUP_PROVIDER") ??
-    (primaryName === "polza" ? "flux-kontext" : "polza");
+  const configuredBackup = Deno.env.get("IMAGE_BACKUP_PROVIDER");
+  const backupName = primaryName === "polza" &&
+      (!configuredBackup || ["flux-kontext", "replicate-flux", "nano-banana", "replicate-nano"].includes(configuredBackup))
+    ? "replicate-nano-2"
+    : configuredBackup ?? "polza";
   return [
     imageRoute(primaryName),
     backupName === "none" ? null : imageRoute(backupName),
@@ -129,11 +137,58 @@ export function providerImageUrl(value: unknown): string {
   return url.href;
 }
 
+type SubmitOutcome = "config" | "network" | "request_timeout" | "http" |
+  "body_timeout" | "body_limit" | "body_invalid" | "body_io" |
+  "unconfirmed" | "provider_failed" | "task_id" | "inline_result";
+
+interface PolzaSubmitTrace {
+  attemptId: string;
+  outcome: SubmitOutcome;
+  transport?: "http1";
+  prepareMs?: number;
+  sourceMode?: "inline" | "url";
+  inlineKiB?: number;
+  rejectedField?: string;
+  headersMs?: number;
+  bodyMs?: number;
+  submitMs?: number;
+  httpStatus?: number;
+  providerRequestId?: string;
+}
+
+// Only recognized opaque identifiers; never log URLs, raw headers, or response text.
+const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{32})$/i;
+const durationMs = (start: number) =>
+  Math.max(0, Math.min(120_000, Math.round(performance.now() - start)));
+
+function emitPolzaSubmit(trace: PolzaSubmitTrace) {
+  try {
+    console.info("polza_photo_submit", JSON.stringify(trace));
+  } catch {
+    // Observability must not change processing outcomes.
+  }
+}
+
+// Error details can contain the photo, signed URL or prompt. Keep only a
+// recognized schema field. Missing or unreadable details do not affect retries.
+async function rejectedField(response: Response): Promise<string> {
+  try {
+    const body = JSON.parse(await readTextBody(response, 16 * 1024, 1000));
+    const field = body?.error?.param ?? body?.error?.field ?? body?.field;
+    if (typeof field === "string") {
+      const match = /^(?:input\.)?(images|prompt|aspect_ratio|max_images|output_format|model)(?:\[\d+\]|\.\d+)?(?:\.(?:data|type))?$/.exec(field);
+      if (match) return match[1];
+    }
+  } catch { /* no diagnostic field */ }
+  return "unknown";
+}
+
 async function providerJson(
   route: ImageRoute,
   url: string,
   body?: unknown,
   fetcher: typeof fetch = fetch,
+  trace?: PolzaSubmitTrace,
 ): Promise<Record<string, unknown>> {
   const family = providerFamily(route.provider);
   const key = Deno.env.get(
@@ -145,13 +200,16 @@ async function providerJson(
   );
   if (!key) throw new ImageTaskError("provider_not_configured", true, true);
   let response: Response;
+  const start = trace ? performance.now() : 0;
+  let signal: AbortSignal | undefined;
   try {
+    signal = AbortSignal.timeout(body === undefined ? 25_000 : 60_000);
     response = await fetcher(url, {
       method: body === undefined ? "GET" : "POST",
       redirect: "error",
       // Submission may include provider-side input preparation even in async
       // mode. A 25s cutoff discarded its only task id during the Nov 3 incident.
-      signal: AbortSignal.timeout(body === undefined ? 25_000 : 60_000),
+      signal,
       headers: {
         Authorization: `${family === "fal" ? "Key" : "Bearer"} ${key}`,
         "Content-Type": "application/json",
@@ -166,9 +224,28 @@ async function providerJson(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
+    if (trace) {
+      trace.headersMs = durationMs(start);
+      trace.outcome = signal?.aborted ? "request_timeout" : "network";
+    }
     throw new ImageTaskError("provider_unavailable", false);
   }
+  if (trace) {
+    trace.headersMs = durationMs(start);
+    trace.httpStatus = response.status;
+    for (const header of ["x-request-id", "x-trace-id"]) {
+      const id = response.headers.get(header);
+      if (id && CORRELATION_ID.test(id)) {
+        trace.providerRequestId = id;
+        break;
+      }
+    }
+  }
   if (!response.ok) {
+    if (trace) trace.outcome = "http";
+    if (trace && [400, 422].includes(response.status)) {
+      trace.rejectedField = await rejectedField(response);
+    }
     void response.body?.cancel().catch(() => {});
     const account = [401, 402, 403].includes(response.status);
     const transientPoll = body === undefined && [408, 425, 429].includes(response.status);
@@ -183,21 +260,40 @@ async function providerJson(
       !transientPoll && (account || response.status === 429),
     );
   }
+  const bodyStart = trace ? performance.now() : 0;
   try {
     const value = JSON.parse(await readTextBody(response, 256 * 1024, 10_000));
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error();
+      throw new SyntaxError();
     }
     return value;
-  } catch {
+  } catch (error) {
+    if (trace) {
+      trace.outcome = signal?.aborted ||
+          error instanceof BodyError && error.code === "body_timeout"
+        ? "body_timeout"
+        : error instanceof BodyError && error.code === "body_too_large"
+        ? "body_limit"
+        : error instanceof SyntaxError ||
+            error instanceof BodyError && error.code === "bad_encoding"
+        ? "body_invalid"
+        : "body_io";
+    }
     throw new ImageTaskError("provider_response", false);
+  } finally {
+    if (trace) trace.bodyMs = durationMs(bodyStart);
   }
 }
 
 function task(route: ImageRoute, data: Record<string, unknown>): ImageTask {
   const id = data.id;
-  if (data.error || ["failed", "canceled"].includes(String(data.status))) {
+  if (["failed", "canceled", "cancelled"].includes(String(data.status))) {
     throw new ImageTaskError("provider_failed", true, true);
+  }
+  const validId = typeof id === "string" && TASK_ID.test(id);
+  if (data.error) {
+    if (validId) return { status: "pending", id };
+    throw new ImageTaskError("provider_response", false);
   }
   let output: unknown;
   if (route.provider === "polza") {
@@ -213,13 +309,11 @@ function task(route: ImageRoute, data: Record<string, unknown>): ImageTask {
     return {
       status: "done",
       url: providerImageUrl(output),
-      ...(typeof id === "string" && TASK_ID.test(id) ? { id } : {}),
+      ...(validId ? { id } : {}),
     };
   }
-  if (
-    typeof id === "string" && TASK_ID.test(id) &&
-    ["pending", "starting", "processing"].includes(String(data.status))
-  ) return { status: "pending", id };
+  // An acknowledgement can arrive before a status or result is available.
+  if (validId) return { status: "pending", id };
   throw new ImageTaskError("provider_response", false);
 }
 
@@ -265,15 +359,32 @@ export async function submitImageTask(
   route: ImageRoute,
   input: ImageInput,
   fetcher?: typeof fetch,
+  ordinaryAttemptId?: string,
 ): Promise<ImageTask> {
   const base = apiBase(route);
   const aspect = input.aspectRatio ??
     { "4x5": "4:5", "1x1": "1:1", "9x16": "9:16" }[input.format];
   if (route.provider === "polza") {
+    const trace: PolzaSubmitTrace | undefined =
+      ordinaryAttemptId && CORRELATION_ID.test(ordinaryAttemptId)
+        ? { attemptId: ordinaryAttemptId, outcome: "config" }
+        : undefined;
+    const prepStart = trace ? performance.now() : 0;
     const photo = await studioPhoto(input.photoUrl, fetcher ?? fetch);
-    return task(
-      route,
-      await providerJson(route, `${base}/media`, {
+    if (trace) {
+      trace.prepareMs = durationMs(prepStart);
+      trace.sourceMode = photo.startsWith("data:") ? "inline" : "url";
+      if (trace.sourceMode === "inline") trace.inlineKiB = Math.ceil(photo.length / 1024);
+    }
+    const submitStart = trace ? performance.now() : 0;
+    let client: Deno.HttpClient | undefined;
+    try {
+      // Large inline requests have stalled before acknowledgement over HTTP/2.
+      // Select the transport BEFORE the only billable POST. Never resend it.
+      client = Deno.createHttpClient({ http1: true, http2: false });
+      if (trace) trace.transport = "http1";
+      const send: typeof fetch = (url, init) => (fetcher ?? fetch)(url, { ...init, client });
+      const data = await providerJson(route, `${base}/media`, {
         model: route.model,
         async: true,
         input: {
@@ -290,8 +401,24 @@ export async function submitImageTask(
           // made results several MB larger and prolonged the CDN/storage stage.
           output_format: "jpeg",
         },
-      }, fetcher),
-    );
+      }, send, trace);
+      if (trace) trace.outcome = "unconfirmed";
+      const result = task(route, data);
+      if (trace) trace.outcome = result.id ? "task_id" : "inline_result";
+      return result;
+    } catch (error) {
+      if (trace && error instanceof ImageTaskError && error.code === "provider_failed") {
+        trace.outcome = "provider_failed";
+      }
+      throw error;
+    } finally {
+      // providerJson consumes the acknowledgement before the connection closes.
+      client?.close();
+      if (trace) {
+        trace.submitMs = durationMs(submitStart);
+        emitPolzaSubmit(trace);
+      }
+    }
   }
   if (route.provider === "fal") {
     const fill = route.model === FAL_FILL_MODEL;
@@ -330,6 +457,14 @@ export async function submitImageTask(
           prompt: input.prompt,
           image_input: [input.photoUrl],
           output_format: "jpg",
+          ...(route.model === REPLICATE_NANO_2
+            ? {
+              aspect_ratio: aspect,
+              resolution: "1K",
+              google_search: false,
+              image_search: false,
+            }
+            : {}),
         }
         : {
           prompt: input.prompt,
@@ -372,15 +507,18 @@ export async function pollImageTask(
     if (result.error) throw new ImageTaskError("provider_failed", true, true);
     return { status: "done", id, url: providerImageUrl(images?.[0]?.url) };
   }
-  return task(
+  const data = await providerJson(
     route,
-    await providerJson(
-      route,
-      route.provider === "polza"
-        ? `${base}/media/${id}`
-        : `${base}/predictions/${id}`,
-      undefined,
-      fetcher,
-    ),
+    route.provider === "polza"
+      ? `${base}/media/${id}`
+      : `${base}/predictions/${id}`,
+    undefined,
+    fetcher,
   );
+  // Do not accept another job's result or replace a previously confirmed ID.
+  if (data.id != null && data.id !== id) throw new ImageTaskError("provider_response", false);
+  if (data.error && !["failed", "canceled", "cancelled"].includes(String(data.status))) {
+    throw new ImageTaskError("provider_response", false);
+  }
+  return task(route, data);
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Screen } from '../components/Screen';
 import { Card } from '../components/primitives/Card';
 import { Pill } from '../components/primitives/Pill';
@@ -19,6 +19,7 @@ import type { FormatId } from '../state/types';
 import { WebApp } from '../telegram/webapp';
 import { api, isBackendReady } from '../api/client';
 import { BrandedResult, canvasToBlob } from '../components/BrandedResult';
+import { initialResult, releaseCompletedJob } from '../lib/completed-job';
 
 const FORMAT_TABS: FormatId[] = ['1x1', '4x5', '9x16'];
 const FORMAT_LABEL: Record<FormatId, string> = {
@@ -28,41 +29,42 @@ const FORMAT_LABEL: Record<FormatId, string> = {
 };
 
 export function ScreenResult() {
-  const { draft, brand, resetDraft, addToHistory } = useApp();
+  const { user, draft, brand, resetDraft, addToHistory } = useApp();
   const { reset, back } = useRouter();
+  const [{ id: jobId, job: completed }] = useState(() => initialResult(user.telegramId));
   const [tab, setTab] = useState<FormatId>(draft.format ?? '1x1');
-  const [resultUrl, setResultUrl] = useState<string | null>(null);
-  const [caption, setCaption] = useState<{ main: string; hashtags: string[] } | null>(null);
-  const [jobId, setJobId] = useState<string | null>(null);
+  const [resultUrl, setResultUrl] = useState(completed?.resultUrl ?? null);
+  const [caption, setCaption] = useState<{ main: string; hashtags: string[] } | null>(completed?.caption ?? null);
+  const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [downloadError, setDownloadError] = useState(false);
+  const [localFile, setLocalFile] = useState<string | null>(null);
+  const onImageError = useCallback(() => setLoadFailed(true), []);
   const [regenLoading, setRegenLoading] = useState(false);
   const [feedback, setFeedback] = useState<'liked' | 'disliked' | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  // Renew signed URLs when a result screen survives a long background interval.
-  useEffect(()=>{
-    if(!jobId || !isBackendReady())return;
-    let active=true;
-    const refresh=()=>{
-      if(document.visibilityState==='hidden')return;
-      void api.getJob(jobId).then(j=>{if(active && j.resultUrl)setResultUrl(j.resultUrl);}).catch(()=>{});
-    };
-    const timer=setInterval(refresh,30*60*1000);
-    document.addEventListener('visibilitychange',refresh);
-    return()=>{active=false;clearInterval(timer);document.removeEventListener('visibilitychange',refresh);};
-  },[jobId]);
+  const actionLink = useRef<{ url: string; refreshed: number } | null>(null);
+  const active = useRef<AbortController | null>(null);
 
-  // Тянем результат с бэка, если job был
   useEffect(() => {
-    const id = sessionStorage.getItem('labframe.lastJobId');
-    if (!id || !isBackendReady()) return;
-    setJobId(id);
-    api.getJob(id).then((j) => {
-      if (j.resultUrl) setResultUrl(j.resultUrl);
-      if (j.caption) setCaption({ main: j.caption.main, hashtags: j.caption.hashtags ?? [] });
-      // Кладём в локальную историю — она рендерится на Home как лента «ПОСЛЕДНИЕ».
-      // Делаем только если есть resultUrl, чтобы не показывать пустые превью.
-      if (j.resultUrl && draft.style && draft.format) {
+    releaseCompletedJob(completed);
+    if (!isBackendReady()) return;
+    if (!jobId) { setLoadFailed(true); return; }
+    const controller = new AbortController();
+    const { signal } = controller;
+    active.current = controller;
+    (async () => {
+      // A successful poll already contains the signed image and caption.
+      // History and explicit retries only read the same job by ID.
+      const j = !attempt && completed ? completed : await api.getJob(jobId, signal);
+      if (signal.aborted) return;
+      if (j.id !== jobId || j.status !== 'done' || !j.resultUrl) throw new Error('result_unavailable');
+      actionLink.current = { url: j.resultUrl, refreshed: Date.now() };
+      setResultUrl(j.resultUrl);
+      setCaption(j.caption ?? null);
+      if (completed && draft.style && draft.format) {
         addToHistory({
-          id,
+          id: jobId,
           style: draft.style,
           format: draft.format,
           workType: draft.workType,
@@ -73,9 +75,33 @@ export function ScreenResult() {
           captionMain: j.caption?.main,
         });
       }
-    }).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    })().catch(() => { if (!signal.aborted) setLoadFailed(true); });
+    return () => { controller.abort(); };
+  }, [jobId, completed, attempt, draft.style, draft.format, draft.workType, addToHistory]);
+
+  // Signed links last one hour. Renew only for an action that needs the link,
+  // without replacing the image already rendered at its original resolution.
+  async function currentLink() {
+    const signal = active.current?.signal;
+    if (!jobId || !signal || signal.aborted) throw new Error('result_unavailable');
+    const link = actionLink.current;
+    if (link && Date.now() - link.refreshed < 30 * 60_000) return link.url;
+    const job = await api.getJob(jobId, signal);
+    if (signal.aborted || job.id !== jobId || job.status !== 'done' || !job.resultUrl) throw new Error('result_unavailable');
+    actionLink.current = { url: job.resultUrl, refreshed: Date.now() };
+    return job.resultUrl;
+  }
+
+  useEffect(() => () => { if (localFile) URL.revokeObjectURL(localFile); }, [localFile]);
+
+  function retryResult() {
+    setLoadFailed(false);
+    setDownloadError(false);
+    setLocalFile(null);
+    setCanvas(null);
+    setResultUrl(null);
+    setAttempt((n) => n + 1);
+  }
 
   const regenHashtags = async () => {
     if (!jobId || regenLoading) return;
@@ -91,33 +117,52 @@ export function ScreenResult() {
     }
   };
 
-  useBackButton(back);
-  useMainButton({
-    text: resultUrl ? '⬇ Скачать пост' : 'Готовим…',
-    enabled: Boolean(resultUrl),
-    onClick: async () => {
-      if (!resultUrl) return;
-      WebApp?.HapticFeedback?.notificationOccurred?.('success');
-      // Если canvas с брендингом готов — скачиваем брендированную версию (с подписью/лого).
-      // Иначе fallback — чистая картинка из storage.
-      const canvas = canvasRef.current;
-      if (canvas) {
+  const signed = draft.branding === 'name' && Boolean((brand.masterName || brand.labName || '').trim());
+  const ready = Boolean(canvas && !loadFailed);
+
+  async function openOriginal() {
+    setDownloadError(false);
+    try { WebApp.openLink(await currentLink()); }
+    catch { setDownloadError(true); }
+  }
+
+  async function download() {
+    if (!canvas || !ready) return;
+    if (!signed) return openOriginal(); // Logo is already in the original server file.
+    setDownloadError(false);
+    try {
+      // Telegram.openLink rejects blob: links. Preserve the local signature
+      // and avoid a second round of JPEG compression.
+      const blob = await canvasToBlob(canvas, 'image/png');
+      if (active.current?.signal.aborted) return;
+      if (!blob) throw new Error('export_failed');
+      const name = 'LabFrame.png';
+      if (typeof File === 'function' && navigator.canShare && navigator.share) {
+        const files = [new File([blob], name, { type: blob.type })];
         try {
-          const blob = await canvasToBlob(canvas);
-          if (blob) {
-            const blobUrl = URL.createObjectURL(blob);
-            WebApp?.openLink?.(blobUrl);
-            // Не отзываем URL сразу — браузер ещё откроет его в новой вкладке.
-            setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
-            return;
-          }
-        } catch { /* fallback ниже */ }
+          if (navigator.canShare({ files })) { await navigator.share({ files }); return; }
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'AbortError') return;
+        }
       }
-      try {
-        const current=jobId ? (await api.getJob(jobId)).resultUrl : resultUrl;
-        if(current)WebApp?.openLink?.(current);
-      }catch{ /* keep private result available in history for a later retry */ }
-    },
+      if (active.current?.signal.aborted) return;
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      setLocalFile(link.href);
+      link.download = name;
+      document.body.appendChild(link);
+      try { link.click(); } finally { link.remove(); }
+    } catch { setDownloadError(true); }
+  }
+
+  useBackButton(back);
+  useMainButton(loadFailed ? {
+    text: jobId ? 'Загрузить результат' : 'На главную',
+    onClick: jobId ? retryResult : () => reset('home'),
+  } : {
+    text: ready ? '⬇ Скачать пост' : 'Загружаем результат…',
+    enabled: ready,
+    onClick: download,
   });
 
   const sendFeedback = async (v: 'liked' | 'disliked') => {
@@ -128,13 +173,30 @@ export function ScreenResult() {
     catch { /* визуально оставляем выбор; на сервере можно повторить позже */ }
   };
 
-  const onShare = () => {
-    if (!resultUrl) return;
+  const onShare = async () => {
+    if (!ready) return;
     WebApp?.HapticFeedback?.impactOccurred?.('light');
-    const text = caption?.main ?? '';
-    const url = `https://t.me/share/url?url=${encodeURIComponent(resultUrl)}&text=${encodeURIComponent(text)}`;
-    WebApp?.openTelegramLink?.(url);
+    setDownloadError(false);
+    try {
+      const url = `https://t.me/share/url?url=${encodeURIComponent(await currentLink())}&text=${encodeURIComponent(caption?.main ?? '')}`;
+      WebApp.openTelegramLink(url);
+    } catch { setDownloadError(true); }
   };
+
+  if (loadFailed) {
+    return <Screen>
+      <div role="alert" style={{ padding: '22px 18px' }}>
+        <h2>Не удалось загрузить результат</h2>
+        <p>{jobId
+          ? 'Проверьте соединение и загрузите эту же работу. Повторная обработка и списание не нужны.'
+          : 'Откройте работу из истории на главном экране.'}</p>
+        {jobId && <button type="button" onClick={() => reset('home')} style={{
+          color: 'var(--c-on-dark)', background: 'transparent', border: '1px solid var(--c-line)',
+          font: 'inherit', borderRadius: 'var(--r-md)', minHeight: 48, width: '100%',
+        }}>К истории работ</button>}
+      </div>
+    </Screen>;
+  }
 
   return (
     <Screen>
@@ -187,16 +249,16 @@ export function ScreenResult() {
             }}
           >
             {resultUrl ? (
-              // Брендирование делаем на фронте через canvas: AI рисует чистую картинку,
-              // мы накладываем подпись/лого выбранным шрифтом (image-модели рендерят шрифты плохо).
+              // Подпись добавляем на canvas, логотип уже нанесён на сервере.
               <BrandedResult
                 src={resultUrl}
                 brand={brand}
                 branding={draft.branding ?? 'none'}
                 styleId={draft.style}
-                onReady={(c) => { canvasRef.current = c; }}
+                onReady={setCanvas}
+                onError={onImageError}
               />
-            ) : draft.photo?.url ? (
+            ) : !isBackendReady() && draft.photo?.url ? (
               <img
                 src={draft.photo.url}
                 alt="result"
@@ -234,7 +296,7 @@ export function ScreenResult() {
 
       {/* Фидбэк-плашка: в тестовом режиме спрашиваем юзера как ему результат.
           Это сигнал для AI-агента — он будет копить такие оценки и подстраиваться. */}
-      {resultUrl && jobId && (
+      {ready && jobId && (
         <div style={{ padding: '0 16px 12px' }}>
           <Card
             kind="dark"
@@ -290,7 +352,7 @@ export function ScreenResult() {
         </div>
       )}
 
-      {draft.textType !== 'none' && (
+      {draft.textType !== 'none' && (caption || !isBackendReady()) && (
         <div style={{ padding: '0 16px 12px' }}>
           <Card kind="dark" pad={16} radius={22}>
             <div
@@ -374,8 +436,8 @@ export function ScreenResult() {
             alignItems: 'center',
             justifyContent: 'center',
             gap: 6,
-            opacity: resultUrl ? 1 : 0.5,
-            pointerEvents: resultUrl ? 'auto' : 'none',
+            opacity: ready ? 1 : 0.5,
+            pointerEvents: ready ? 'auto' : 'none',
           }}
         >
           <IconShare size={18} color="var(--c-accent)" />
@@ -416,9 +478,16 @@ export function ScreenResult() {
       </div>
 
       <div style={{ padding: '0 16px 8px' }}>
-        <Pill size="md" kind="dark" icon={<IconDownload size={14} />}>
+        {downloadError && <p role="alert">Не удалось открыть файл. Проверьте соединение и попробуйте ещё раз.</p>}
+        {localFile && <a download="LabFrame.png" href={localFile} style={{ color: 'var(--c-accent)' }}>
+          Сохранить PNG с подписью
+        </a>}
+        {signed && (localFile || downloadError) && <button type="button" className="main-action-button" onClick={openOriginal}>
+          Открыть оригинал без подписи
+        </button>}
+        {!localFile && !downloadError && <Pill size="md" kind="dark" icon={<IconDownload size={14} />}>
           Скачивание управляется кнопкой Telegram снизу
-        </Pill>
+        </Pill>}
       </div>
     </Screen>
   );

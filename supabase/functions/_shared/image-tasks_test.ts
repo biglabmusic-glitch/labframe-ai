@@ -185,11 +185,90 @@ Deno.test("fal polling uses owner/app path and opts out of payload history", asy
 Deno.test("fal is not silently added to the default fallback chain", () => {
   assertEquals(imageRoutes().map((r) => r.provider), [
     "polza",
-    "replicate-flux",
+    "replicate-nano",
   ]);
   Deno.env.set("IMAGE_BACKUP_PROVIDER", "fal");
   assertEquals(imageRoutes().map((r) => r.provider), ["polza", "fal"]);
   Deno.env.delete("IMAGE_BACKUP_PROVIDER");
+});
+Deno.test("Polza has one HTTP/1.1 submission with identical input and no transport override on GET", async () => {
+  const original = Deno.createHttpClient;
+  let created = 0, closed = 0, posts = 0;
+  const client = { close: () => { closed++; } } as Deno.HttpClient;
+  Deno.createHttpClient = (options) => {
+    assertEquals(options, { http1: true, http2: false });
+    created++;
+    return client;
+  };
+  try {
+    const source = "data:image/jpeg;base64,/9j/2Q==";
+    const fetcher: typeof fetch = async (_url, init) => {
+      if (init?.method === "GET") {
+        assertEquals("client" in init, false);
+        return response({ id: "ack", status: "pending" });
+      }
+      posts++;
+      assertEquals(init && "client" in init && init.client, client);
+      assertEquals(JSON.parse(String(init?.body)), {
+        model: polza.model, async: true,
+        input: { prompt: input.prompt, aspect_ratio: "4:5", max_images: 1,
+          images: [{ type: "base64", data: source }], output_format: "jpeg" },
+      });
+      return new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          assertEquals(closed, 0);
+          controller.enqueue(new TextEncoder().encode('{"id":"ack","status":"pending"}'));
+          controller.close();
+        },
+      }));
+    };
+    await submitImageTask(polza, { ...input, photoUrl: source }, fetcher);
+    await pollImageTask(polza, "ack", fetcher);
+    assertEquals([posts, created, closed], [1, 1, 1]);
+    await assertRejects(() => submitImageTask(polza, input, async () => {
+      posts++;
+      throw new TypeError("lost headers");
+    }), ImageTaskError);
+    assertEquals([posts, created, closed], [2, 2, 2]);
+  } finally {
+    Deno.createHttpClient = original;
+  }
+});
+
+Deno.test("existing production backup preserves Nano 2 framing and output settings", async () => {
+  const backup = imageRoutes()[1];
+  assertEquals(backup, { provider: "replicate-nano", model: "google/nano-banana-2" });
+  await submitImageTask(backup, input, async (url, init) => {
+    assertEquals(String(url), "https://api.replicate.com/v1/models/google/nano-banana-2/predictions");
+    assertEquals(init && "client" in init, false);
+    assertEquals(JSON.parse(String(init?.body)).input, {
+      prompt: input.prompt, image_input: [input.photoUrl], output_format: "jpg",
+      aspect_ratio: "4:5", resolution: "1K", google_search: false, image_search: false,
+    });
+    return response({ id: "prediction", status: "starting" });
+  });
+});
+
+Deno.test("a 400 logs a schema field only, never rejected data or unrecognized field names", async () => {
+  const info = console.info;
+  const logs: string[] = [];
+  console.info = (...args) => logs.push(args.join(" "));
+  try {
+    for (const param of ["input.images[0].data", "input.secret", "input.prompt"]) {
+      const error = await assertRejects(() =>
+        submitImageTask(polza, { ...input, prompt: "secret" },
+          async () => response({ error: { param, message: "secret" } }, 400),
+          "12345678-1234-1234-1234-123456789012"), ImageTaskError);
+      assertEquals(error.code, "provider_http_400");
+      assertEquals(error.canFallback, false);
+    }
+    assertEquals(logs.map(line => JSON.parse(line.slice(line.indexOf("{"))).rejectedField),
+      ["images", "unknown", "prompt"]);
+    assertEquals(logs.some(line => /secret|https:|input\./.test(line)), false);
+  } finally {
+    console.info = info;
+  }
 });
 Deno.test("fal Fill sends a native mask and keeps the input framing without unsupported aspect fields", async () => {
   const route = { provider: "fal", model: FAL_FILL_MODEL } as const;

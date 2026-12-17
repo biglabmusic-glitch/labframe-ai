@@ -49,7 +49,7 @@ async function checkpoint(job: Job, values: Record<string, unknown>) {
 async function defer(job: Job) {
   await checkpoint(job, {
     worker_lease_until: null,
-    next_poll_at: new Date(Date.now() + 10_000).toISOString(),
+    next_poll_at: new Date(Date.now() + 4_000).toISOString(),
   });
 }
 
@@ -82,15 +82,16 @@ Deno.serve(async (req) => {
     return jsonResponse({ ok: true, picked: 0, thumbs });
   }
   let stage = 'prepare';
+  const pollUntil = Date.now() + 20_000;
   try {
     let resultPath = job.result_path;
     let model: string = job.model_used ?? '';
+    const { data: brand, error: brandError } = await db.from('brand')
+      .select('master_name,lab_name,default_style,logo_placement,hashtags,logo_path,font_id')
+      .eq('user_id', job.user_id).maybeSingle();
+    if (brandError) throw new TemporaryStorageError();
+    let preview: Promise<unknown> | undefined;
     if (!resultPath) {
-      const { data: brand, error: brandError } = await db.from('brand').select('*').eq(
-        'user_id',
-        job.user_id,
-      ).maybeSingle();
-      if (brandError) throw new TemporaryStorageError();
       const photoUrl = await signUrl('photos', job.photo_path, 15 * 60);
       const logoUrl = job.branding === 'logo' && brand?.logo_path
         ? await signUrl('brand', brand.logo_path, 15 * 60)
@@ -170,13 +171,16 @@ Deno.serve(async (req) => {
         style: job.style,
         format: job.format,
         prompt,
-      }, job.is_test ? job.test_provider ?? undefined : undefined);
+      }, job.is_test ? job.test_provider ?? undefined : undefined, pollUntil);
       if (image.status === 'pending') {
         await defer(job);
         return jsonResponse({ ok: true, jobId: job.id, status: 'processing' });
       }
       model = image.provider;
       stage = 'download_image';
+      // Submission can use up to a minute. Renew the fenced lease before the
+      // separate CDN/download stage so recovery cannot claim it mid-download.
+      await checkpoint(job, { worker_lease_until: new Date(Date.now() + 120_000).toISOString() });
       const base = await fetchBytes(image.imageUrl);
       let final = base;
       if (logoUrl) {
@@ -200,13 +204,14 @@ Deno.serve(async (req) => {
       );
       // A durable checkpoint: retries of later stages cannot create another image.
       await checkpoint(job, { result_path: resultPath, model_used: model });
-      await saveThumb(job.id, resultPath, final);
-      await logAi(job.id, 'image-ai', model, image.durationMs, true);
+      // The full-resolution file is durable. Prepare its optional thumbnail
+      // alongside the caption, without another brand lookup.
+      preview = Promise.all([
+        saveThumb(job.id, resultPath, final),
+        logAi(job.id, 'image-ai', model, image.durationMs, true),
+      ]);
     }
     stage = 'generate_caption';
-    const { data: brand, error: brandError } = await db.from('brand').select('master_name,hashtags')
-      .eq('user_id', job.user_id).maybeSingle();
-    if (brandError) throw new TemporaryStorageError();
     const text = await generateText({
       workType: job.work_type ?? undefined,
       textType: job.text_type,
@@ -227,6 +232,7 @@ Deno.serve(async (req) => {
         text.fallbackReason,
       );
     }
+    await preview;
     stage = 'complete';
     await checkpoint(job, {
       status: 'done',
@@ -269,15 +275,15 @@ Deno.serve(async (req) => {
         'provider_health_unavailable',
       ].includes(code) || /^(signUrl|uploadBytes|fetchBytes)/.test(code)
     ) {
+      const retryReason = /^fetchBytes [a-z_0-9]+$/.test(code)
+        ? code.replace('fetchBytes ', 'download_') : 'storage_unavailable';
       console.error('job stage deferred', {
         jobId: job.id,
         stage,
-        code: /^fetchBytes [a-z_0-9]+$/.test(code)
-          ? code.replace('fetchBytes ', 'download_')
-          : 'storage_unavailable',
+        code: retryReason,
       });
       await defer(job).catch(() => {});
-      return jsonResponse({ error: 'processing_unavailable', jobId: job.id }, { status: 503 });
+      return jsonResponse({ error: 'processing_unavailable', jobId: job.id, stage, retryReason }, { status: 503 });
     }
     const safe =
       /^(image_providers_unavailable|provider_daily_limit|provider_[a-z_0-9]+|account_\d{3})$/.test(

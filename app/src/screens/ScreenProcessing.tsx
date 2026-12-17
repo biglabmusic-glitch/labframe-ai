@@ -9,6 +9,7 @@ import { useBackButton } from '../telegram/useBackButton';
 import { useRouter } from '../router/Router';
 import { api, isBackendReady, friendlyError } from '../api/client';
 import { clearPendingRequest, pendingRequestKey } from '../lib/job-request';
+import { handOffCompletedJob } from '../lib/completed-job';
 import { SUPPORT_URL } from '../constants';
 
 const STEPS = [
@@ -16,6 +17,14 @@ const STEPS = [
   'Обработка изображения',
   'Сохранение и подпись',
 ];
+
+// Access sessionStorage only inside the helpers' try/catch blocks. Private
+// WebViews can throw even on reading the window.sessionStorage property.
+const requestStorage = {
+  getItem: (key: string) => sessionStorage.getItem(key),
+  setItem: (key: string, value: string) => sessionStorage.setItem(key, value),
+  removeItem: (key: string) => sessionStorage.removeItem(key),
+};
 
 interface ProcessingError {
   title: string;
@@ -31,7 +40,8 @@ export function ScreenProcessing() {
   const [activeIdx, setActiveIdx] = useState(0);
   const [error, setError] = useState<ProcessingError | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [jobSaved,setJobSaved]=useState(false);
+  const [jobSaved, setJobSaved] = useState(false);
+  const confirmedId = useRef<string | null>(null);
 
   useBackButton(null);
   useMainButton(null);
@@ -89,27 +99,30 @@ export function ScreenProcessing() {
           decorPreset:   draft.decor?.preset,
           decorAddition: draft.decor?.addition,
         };
-        const requestKey=pendingRequestKey(sessionStorage,user.telegramId ?? 0,input);
-        const job = await api.createJob({...input,requestKey},controller.signal);
-        if(controller.signal.aborted)return;
-        setJobSaved(true);
-        const finalJob = await api.waitForJob(job.id,(j)=>{
+        // After acknowledgment reconnect directly to this job. Only an
+        // unacknowledged POST may need to resume via its idempotency key.
+        if (!confirmedId.current) {
+          const requestKey = pendingRequestKey(requestStorage, user.telegramId ?? 0, input);
+          const job = await api.createJob({ ...input, requestKey }, controller.signal);
+          if (controller.signal.aborted) return;
+          if (!job.id) throw new Error('job_create_unavailable');
+          confirmedId.current = job.id;
+          setJobSaved(true);
+        }
+        const finalJob = await api.waitForJob(confirmedId.current,(j)=>{
           if(!controller.signal.aborted)setActiveIdx(j.stage==='caption'?2:j.stage==='image'?1:0);
         },2000,undefined,controller.signal);
         if(controller.signal.aborted)return;
-        clearPendingRequest(sessionStorage,user.telegramId ?? 0);
+        if (finalJob.id !== confirmedId.current) throw new Error('result_unavailable');
+        clearPendingRequest(requestStorage, user.telegramId ?? 0);
         if (finalJob.status === 'done') {
           setActiveIdx(STEPS.length - 1);
-          setDraft({
-            status: 'done',
-            // result в state мы не храним, тянем по id из get-job на ScreenResult.
-            // Сохраняем id, чтобы Result знал куда смотреть.
-            // (Маленький хак: пихаем в photo.url, либо расширить тип позднее.)
-          });
-          // Используем sessionStorage для передачи jobId
-          sessionStorage.setItem('labframe.lastJobId', finalJob.id);
+          handOffCompletedJob(user.telegramId, finalJob);
+          setDraft({ status: 'done' });
           replace('result');
         } else {
+          confirmedId.current = null;
+          setJobSaved(false);
           setDraft({ status: 'failed' });
           setError({ ...friendlyError(finalJob.error ?? 'processing_failed'), terminal: true });
         }
@@ -135,7 +148,9 @@ export function ScreenProcessing() {
         sub={
           error
             ? error.sub
-            : 'Обычно около минуты. Можно свернуть Telegram — работа продолжится, а готовый результат появится в истории.'
+            : jobSaved
+              ? 'Можно свернуть Telegram. Обработка продолжится, а готовый результат появится в истории.'
+              : 'Дождитесь подтверждения, что работа сохранена.'
         }
       />
 

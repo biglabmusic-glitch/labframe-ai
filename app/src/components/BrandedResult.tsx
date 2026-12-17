@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { FONTS_BY_ID } from '../lib/fonts';
 import type { BrandData } from '../state/types';
 
 interface Props {
-  /** URL чистой картинки из storage (без подписи/лога). */
+  /** URL готовой картинки из Storage. Логотип, если выбран, уже добавлен сервером. */
   src: string;
   /** Параметры бренда из useApp(). */
   brand: BrandData;
@@ -14,6 +14,7 @@ interface Props {
   /** Вызывается, когда canvas готов и в нём финальная картинка. Родитель использует
    *  ref для скачивания/шеринга через canvas.toBlob. */
   onReady?: (canvas: HTMLCanvasElement | null) => void;
+  onError: () => void;
 }
 
 const PLACEMENT_TO_POS: Record<BrandData['logoPlacement'], { x: 'left' | 'right'; y: 'top' | 'bottom' }> = {
@@ -24,28 +25,28 @@ const PLACEMENT_TO_POS: Record<BrandData['logoPlacement'], { x: 'left' | 'right'
 };
 
 /**
- * Рендерит сгенерированную картинку и накладывает подпись/лого ПОВЕРХ через canvas.
- * AI получает чистую картинку без текста (image-модели рендерят шрифты ужасно),
- * а тут мы используем настоящий Google Font юзера для гарантированно красивой подписи.
- *
- * При готовности canvas передаётся наверх через onReady — там его можно превратить в Blob
- * для скачивания.
+ * Render at original resolution. The deadline also covers a stalled response
+ * body, image decoding and font preparation inside a Telegram WebView.
  */
-export function BrandedResult({ src, brand, branding, styleId, onReady }: Props) {
+export function BrandedResult({ src, brand, branding, styleId, onReady, onError }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [, setRevision] = useState(0);  // принудительный re-render на ресайз картинки
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      controller.abort();
+      onError();
+    }, 30_000);
+    onReady?.(null);
     (async () => {
       const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const ctx = canvas?.getContext('2d');
+      if (!canvas || !ctx) throw new Error('canvas unavailable');
 
       // 1. Загрузить картинку (с CORS чтобы canvas не tainted при toBlob).
-      const img = await loadImage(src);
-      if (cancelled) return;
+      const img = await fetchAsBlobImage(src, signal);
+      if (signal.aborted) return;
 
       // Размеры canvas = размеры исходной картинки (рендерим в нативном разрешении).
       canvas.width  = img.naturalWidth;
@@ -63,6 +64,7 @@ export function BrandedResult({ src, brand, branding, styleId, onReady }: Props)
           // Без этого canvas нарисует system fallback (Arial), и обещанный Playfair / Cormorant
           // никак не отрисуется.
           await ensureFontLoaded(fontDef.cssFamily, 64);
+          if (signal.aborted) return;
           drawSignature(ctx, name, fontDef.cssFamily, placement, styleId);
         }
       }
@@ -71,14 +73,13 @@ export function BrandedResult({ src, brand, branding, styleId, onReady }: Props)
       // фотография из чата — которую как раз и сохраняют — уходила без него.
       // Рисовать поверх второй раз означало бы два логотипа в кадре.
 
-      if (!cancelled) {
-        setRevision((r) => r + 1);
-        onReady?.(canvas);
-      }
-    })();
-    return () => { cancelled = true; };
+      onReady?.(canvas);
+    })().catch(() => {
+      if (!signal.aborted) onError();
+    }).finally(() => clearTimeout(timer));
+    return () => { clearTimeout(timer); controller.abort(); };
     // src и параметры — все важные для перерисовки.
-  }, [src, brand.fontId, brand.masterName, brand.labName, brand.logoUrl, brand.logoPlacement, branding, styleId, onReady]);
+  }, [src, brand.fontId, brand.masterName, brand.labName, brand.logoPlacement, branding, styleId, onReady, onError]);
 
   return (
     <canvas
@@ -94,29 +95,27 @@ export function BrandedResult({ src, brand, branding, styleId, onReady }: Props)
 // Решение: тянем байты через fetch → blob → object URL (same-origin) и уже его рисуем.
 // cache:'reload' обходит «отравленный» no-cors кэш-энтри: Telegram мог предзагрузить ту же
 // картинку из чата без CORS, и обычный fetch достал бы непрозрачный ответ.
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return fetchAsBlobImage(src).catch(() => loadFromUrl(src, 'anonymous'));
-}
-
-async function fetchAsBlobImage(src: string): Promise<HTMLImageElement> {
-  const res = await fetch(src, { mode: 'cors', cache: 'reload' });
+async function fetchAsBlobImage(src: string, signal: AbortSignal): Promise<HTMLImageElement> {
+  const res = await fetch(src, { mode: 'cors', cache: 'reload', signal });
   if (!res.ok) throw new Error(`fetch ${res.status}`);
   const blob = await res.blob();
   const objUrl = URL.createObjectURL(blob);
   try {
-    return await loadFromUrl(objUrl);
+    return await loadFromUrl(objUrl, signal);
   } finally {
     // img уже декодирован в память — object URL больше не нужен.
     URL.revokeObjectURL(objUrl);
   }
 }
 
-function loadFromUrl(src: string, crossOrigin?: string): Promise<HTMLImageElement> {
+function loadFromUrl(src: string, signal: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    if (crossOrigin) img.crossOrigin = crossOrigin;
-    img.onload  = () => resolve(img);
-    img.onerror = () => reject(new Error('img load failed'));
+    const cancel = () => { img.removeAttribute('src'); reject(new DOMException('Aborted', 'AbortError')); };
+    if (signal.aborted) return cancel();
+    signal.addEventListener('abort', cancel, { once: true });
+    img.onload  = () => { signal.removeEventListener('abort', cancel); resolve(img); };
+    img.onerror = () => { signal.removeEventListener('abort', cancel); reject(new Error('img load failed')); };
     img.src = src;
   });
 }

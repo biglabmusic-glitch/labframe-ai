@@ -17,7 +17,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Сколько ждём готовности job, прежде чем показать ошибку.
- * Больше, чем watchdog в process-job (5 мин на processing), чтобы юзер сначала
+ * Больше, чем watchdog обработки, чтобы юзер сначала
  * увидел настоящую причину сбоя от бэка, а не общий таймаут.
  */
 const JOB_POLL_TIMEOUT_MS = 14 * 60 * 1000;
@@ -35,7 +35,9 @@ const JOB_POLL_TIMEOUT_MS = 14 * 60 * 1000;
 // этом не срабатывал: он ждёт ошибки, а её не случалось.
 const REQUEST_TIMEOUT_MS = 12_000;
 
-async function fetchWithRetry(url: string, init: RequestInit, retries = 2): Promise<Response> {
+async function receiveWithRetry<T>(
+  url: string, init: RequestInit, retries: number, read: (response: Response) => Promise<T>,
+): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     // Контроллер с таймером, а не AbortSignal.timeout: последнего нет в части
@@ -46,22 +48,27 @@ async function fetchWithRetry(url: string, init: RequestInit, retries = 2): Prom
     init.signal?.addEventListener('abort',abort,{once:true});
     if(init.signal?.aborted)ctrl.abort();
     try {
-      return await fetch(url, { ...init, signal: ctrl.signal });
+      const response = await fetch(url, { ...init, signal: ctrl.signal });
+      return await read(response);
     } catch (e) {
       if(init.signal?.aborted)throw e;
-      lastErr = e;
-      if (attempt < retries) await sleep(600 * (attempt + 1)); // 0.6s, 1.2s
+      lastErr = ctrl.signal.aborted ? new Error('network timeout') : e;
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener('abort',abort);
     }
+    if (attempt < retries) await sleep(600 * (attempt + 1)); // 0.6s, 1.2s
   }
   throw lastErr instanceof Error ? lastErr : new Error('network');
 }
 
+function fetchWithRetry(url: string, init: RequestInit, retries = 2): Promise<Response> {
+  return receiveWithRetry(url, init, retries, async response => response);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!API_BASE) throw new Error('VITE_API_BASE_URL is not set');
-  const res = await fetchWithRetry(`${API_BASE}${path}`, {
+  const options = {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -69,7 +76,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...(SUPABASE_ANON ? { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}` } : {}),
       ...init?.headers,
     },
-  });
+  };
+  // Заголовки могут прийти, а тело зависнуть. Повтор чтения безопасен только для
+  // статуса и создания с тем же requestKey. HTTP-ошибки возвращаем без повтора.
+  const url = `${API_BASE}${path}`;
+  if (path === '/create-job' || path.startsWith('/get-job?')) {
+    const result = await receiveWithRetry(url, options, 2, async response => {
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null);
+        const code = detail?.code ? `/${detail.code}` : '';
+        return { error: `${response.status} ${path}: ${detail?.error ?? ''}${code}` };
+      }
+      try {
+        return { value: await response.json() as T };
+      } catch {
+        throw new Error('network incomplete response');
+      }
+    });
+    if ('error' in result) throw new Error(result.error);
+    return result.value;
+  }
+  const res = await fetchWithRetry(url, options);
   if (!res.ok) {
     let detail = '';
     try {
@@ -597,6 +624,10 @@ export function isBackendReady(): boolean {
  * Неизвестные ошибки получают безопасную подсказку без внутренних кодов.
  */
 export function friendlyError(raw: string): { title: string; sub: string } {
+  if (raw.includes('provider_submission_unknown')) return {
+    title: 'Сервис не подтвердил запуск',
+    sub: 'Мы не отправляли фото повторно. За неудачную обработку генерация возвращается на баланс.',
+  };
   if (raw.includes('processing_failed')) return { title: 'Не удалось обработать фото', sub: 'Во время обработки произошёл сбой. Попробуйте позже или напишите в поддержку.' };
   if(raw.includes('consent_required'))return {title:'Нужно согласие',sub:'Откройте приложение заново и примите условия обработки данных.'};
   if(raw.includes('daily_limit') || raw.includes('provider_daily_limit'))return {title:'Достигнут дневной лимит',sub:'Попробуйте позже. За неудачную обработку генерация возвращается.'};
